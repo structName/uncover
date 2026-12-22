@@ -6,6 +6,22 @@ import (
 	"net"
 )
 
+const (
+	StopReasonExhausted = "exhausted"
+	StopReasonLimit     = "limit"
+	StopReasonEngineCap = "engine_cap"
+	StopReasonError     = "error"
+	StopReasonCanceled  = "canceled"
+	StopReasonEmptyPage = "empty_page"
+)
+
+type QuerySummary struct {
+	ReportedTotal *int   `json:"reported_total,omitempty"`
+	RawFetched    int    `json:"raw_fetched"`
+	SkippedHits   int    `json:"skipped_hits,omitempty"`
+	StopReason    string `json:"stop_reason,omitempty"`
+}
+
 type Result struct {
 	Timestamp int64             `json:"timestamp"`
 	Source    string            `json:"source"`
@@ -14,6 +30,7 @@ type Result struct {
 	Host      string            `json:"host"`
 	Url       string            `json:"url"`
 	Extras    map[string]string `json:"extras,omitempty"`
+	Summary   *QuerySummary     `json:"summary,omitempty"`
 	Raw       []byte            `json:"-"`
 	Error     error             `json:"-"`
 }

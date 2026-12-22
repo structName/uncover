@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
-
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
 
 	"github.com/projectdiscovery/uncover/sources"
 )
@@ -42,10 +44,21 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 
 		currentPage := 1
 		pageSize := sources.ClampPageSize(query.Limit, MaxPageSize)
-		var numberOfResults, totalResults int
+		var numberOfResults int
+		var reportedTotal *int
+		stopReason := ""
 		for {
 			if session.Context().Err() != nil {
+				stopReason = sources.StopReasonCanceled
 				break
+			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					stopReason = sources.StopReasonLimit
+					break
+				}
 			}
 			zoomeyeRequest := &ZoomEyeRequest{
 				Query:    query.Query,
@@ -53,20 +66,41 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 				PageSize: pageSize,
 			}
 
-			zoomeyeResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, zoomeyeRequest, results)
+			emitted, zoomeyeResponse, hasTotal := agent.query(session.ResolveURL(agent.Name(), URL), session, zoomeyeRequest, results, remaining)
 
 			if zoomeyeResponse == nil {
+				stopReason = sources.StopReasonError
 				break
 			}
 			currentPage++
-			numberOfResults += len(zoomeyeResponse.Results)
-			if totalResults == 0 {
-				totalResults = zoomeyeResponse.Total
+			numberOfResults += emitted
+			if hasTotal && reportedTotal == nil {
+				total := zoomeyeResponse.Total
+				reportedTotal = &total
 			}
 
-			if numberOfResults >= query.Limit || numberOfResults >= totalResults || len(zoomeyeResponse.Results) == 0 {
+			if reportedTotal != nil && (*reportedTotal == 0 || numberOfResults >= *reportedTotal) {
+				stopReason = sources.StopReasonExhausted
 				break
 			}
+			if query.Limit <= 0 || numberOfResults >= query.Limit {
+				stopReason = sources.StopReasonLimit
+				break
+			}
+			if len(zoomeyeResponse.Results) == 0 {
+				stopReason = sources.StopReasonEmptyPage
+				break
+			}
+		}
+		if session.Context().Err() == nil {
+			session.SendResult(results, sources.Result{
+				Source: agent.Name(),
+				Summary: &sources.QuerySummary{
+					ReportedTotal: reportedTotal,
+					RawFetched:    numberOfResults,
+					StopReason:    stopReason,
+				},
+			})
 		}
 	}()
 
@@ -97,27 +131,51 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, zoomeyeReques
 	return session.Do(request, agent.Name())
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *ZoomEyeRequest, results chan sources.Result) *ZoomEyeResponse {
+func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *ZoomEyeRequest, results chan sources.Result, remaining int) (int, *ZoomEyeResponse, bool) {
 	resp, err := agent.queryURL(session, URL, zoomeyeRequest)
+	if resp != nil && resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
+
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
+			return 0, nil, false
+		}
+		return 0, nil, false
+	}
 
 	zoomeyeResponse := &ZoomEyeResponse{}
-	if err := json.NewDecoder(resp.Body).Decode(zoomeyeResponse); err != nil {
+	if err := json.Unmarshal(bodyBytes, zoomeyeResponse); err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
+	}
+	if envErr := zoomeyeEnvelopeError(zoomeyeResponse); envErr != nil {
+		session.SendResult(results, sources.Result{Source: agent.Name(), Error: envErr})
+		return 0, nil, false
 	}
 
-	for _, zr := range zoomeyeResponse.Results {
+	var totalProbe struct {
+		Total *int `json:"total"`
+	}
+	_ = json.Unmarshal(bodyBytes, &totalProbe)
+	hasTotal := totalProbe.Total != nil
+
+	rows := zoomeyeResponse.Results
+	if remaining > 0 && len(rows) > remaining {
+		rows = rows[:remaining]
+	}
+
+	emitted := 0
+	for _, zr := range rows {
 		sourceResult := sources.Result{Source: agent.Name()}
 		sourceResult.IP = zr.IP
 		sourceResult.Port = zr.Port
@@ -156,9 +214,57 @@ func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *
 		raw, _ := json.Marshal(zr)
 		sourceResult.Raw = raw
 		if !session.SendResult(results, sourceResult) {
-			return nil
+			return emitted, nil, hasTotal
 		}
+		emitted++
 	}
 
-	return zoomeyeResponse
+	return emitted, zoomeyeResponse, hasTotal
+}
+
+func zoomeyeEnvelopeError(resp *ZoomEyeResponse) error {
+	if resp == nil {
+		return nil
+	}
+	errRaw := bytes.TrimSpace(resp.Error)
+	if len(errRaw) > 0 && !bytes.Equal(errRaw, []byte("null")) && !bytes.Equal(errRaw, []byte("false")) && !bytes.Equal(errRaw, []byte(`""`)) {
+		var errStr string
+		if err := json.Unmarshal(errRaw, &errStr); err == nil {
+			if trimmed := strings.TrimSpace(errStr); trimmed != "" {
+				return fmt.Errorf("zoomeye error: %s", trimmed)
+			}
+		} else {
+			return fmt.Errorf("zoomeye error: %s", string(errRaw))
+		}
+	}
+	codeRaw := bytes.TrimSpace(resp.Code)
+	if len(codeRaw) == 0 || bytes.Equal(codeRaw, []byte("null")) {
+		return nil
+	}
+	msg := strings.TrimSpace(resp.Message)
+	var num int
+	if err := json.Unmarshal(codeRaw, &num); err == nil {
+		if num == 60000 || num == http.StatusOK {
+			return nil
+		}
+		if msg != "" {
+			return fmt.Errorf("zoomeye error (code %d): %s", num, msg)
+		}
+		return fmt.Errorf("zoomeye error (code %d)", num)
+	}
+	var str string
+	if err := json.Unmarshal(codeRaw, &str); err == nil {
+		s := strings.TrimSpace(str)
+		if s == "" || s == "60000" || s == "200" {
+			return nil
+		}
+		if msg != "" {
+			return fmt.Errorf("zoomeye error (code %s): %s", s, msg)
+		}
+		return fmt.Errorf("zoomeye error (code %s)", s)
+	}
+	if msg != "" {
+		return fmt.Errorf("zoomeye error (code %s): %s", string(codeRaw), msg)
+	}
+	return fmt.Errorf("zoomeye error (code %s)", string(codeRaw))
 }

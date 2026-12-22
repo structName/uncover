@@ -32,38 +32,19 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 	go func() {
 		defer close(results)
 
-		numberOfResults := 0
-
-		for {
-			if session.Context().Err() != nil {
-				break
-			}
-			publicwwwRequest := &Request{
-				Query: query.Query,
-			}
-
-			if numberOfResults > query.Limit {
-				break
-			}
-
-			publicwwwResponse := agent.query(publicwwwRequest.buildURL(session.ResolveBaseURL(agent.Name(), baseURL), session.Keys.PublicwwwToken), session, results)
-
-			if publicwwwResponse == nil {
-				break
-			}
-
-			if len(publicwwwResponse) == 0 {
-				break
-			}
-
-			numberOfResults += len(publicwwwResponse)
+		if session.Context().Err() != nil {
+			return
 		}
+		publicwwwRequest := &Request{
+			Query: query.Query,
+		}
+		agent.query(publicwwwRequest.buildURL(session.ResolveBaseURL(agent.Name(), baseURL), session.Keys.PublicwwwToken), session, results, query.Limit)
 	}()
 
 	return results, nil
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, results chan sources.Result) []string {
+func (agent *Agent) query(URL string, session *sources.Session, results chan sources.Result, limit int) []string {
 	resp, err := agent.queryURL(session, URL)
 	if resp != nil && resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
@@ -88,6 +69,9 @@ func (agent *Agent) query(URL string, session *sources.Session, results chan sou
 
 	var lines []string
 	for {
+		if limit > 0 && len(lines) >= limit {
+			return lines
+		}
 		record, err := reader.Read()
 		if err != nil {
 			if err == io.EOF {

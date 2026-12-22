@@ -1,5 +1,7 @@
 package quake
 
+import "encoding/json"
+
 type quakeService struct {
 	Name   string            `json:"name"`
 	Banner string            `json:"banner"`
@@ -32,10 +34,10 @@ type responseData struct {
 }
 
 type pagination struct {
-	Count     int `json:"count"`
-	PageIndex int `json:"page_index"`
-	PageSize  int `json:"page_size"`
-	Total     int `json:"total"`
+	Count     int  `json:"count"`
+	PageIndex int  `json:"page_index"`
+	PageSize  int  `json:"page_size"`
+	Total     *int `json:"total"`
 }
 
 type meta struct {
@@ -43,7 +45,8 @@ type meta struct {
 }
 
 type Response struct {
-	Data    []responseData `json:"data"`
-	Message string         `json:"message"`
-	Meta    meta           `json:"meta"`
+	Code    json.RawMessage `json:"code"`
+	Data    []responseData  `json:"data"`
+	Message string          `json:"message"`
+	Meta    meta            `json:"meta"`
 }

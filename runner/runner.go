@@ -63,6 +63,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	resultCallback := func(result sources.Result) {
 		optionFields := r.options.OutputFields
 		switch {
+		case result.Summary != nil:
+			return
 		case result.Error != nil:
 			gologger.Warning().Label(result.Source).Msgf("%s\n", result.Error.Error())
 		case r.options.JSON:

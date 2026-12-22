@@ -36,49 +36,62 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 			if session.Context().Err() != nil {
 				break
 			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					break
+				}
+			}
 			netlasRequest := &Request{
 				Query: query.Query,
 				Start: numberOfResults,
 			}
 
-			netlasResponse := agent.query(netlasRequest.buildURL(session.ResolveBaseURL(agent.Name(), baseURL)), session, results)
+			emitted, netlasResponse := agent.query(netlasRequest.buildURL(session.ResolveBaseURL(agent.Name(), baseURL)), session, results, remaining)
 
 			if netlasResponse == nil {
 				break
 			}
 
-			if numberOfResults > query.Limit || len(netlasResponse.Items) == 0 {
+			numberOfResults += emitted
+
+			if query.Limit <= 0 || numberOfResults >= query.Limit || len(netlasResponse.Items) == 0 {
 				break
 			}
-
-			numberOfResults += len(netlasResponse.Items)
 		}
 	}()
 
 	return results, nil
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, results chan sources.Result) *Response {
+func (agent *Agent) query(URL string, session *sources.Session, results chan sources.Result, remaining int) (int, *Response) {
 	resp, err := agent.queryURL(session, URL)
 	if resp != nil && resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
 	}
 
 	netlasResponse := &Response{}
 	if err := json.NewDecoder(resp.Body).Decode(netlasResponse); err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
 	}
 
-	for _, netlasResult := range netlasResponse.Items {
+	items := netlasResponse.Items
+	if remaining > 0 && len(items) > remaining {
+		items = items[:remaining]
+	}
+
+	emitted := 0
+	for _, netlasResult := range items {
 		result := sources.Result{Source: agent.Name()}
 		result.IP = netlasResult.Data.IP
 		result.Port = netlasResult.Data.Port
@@ -86,11 +99,12 @@ func (agent *Agent) query(URL string, session *sources.Session, results chan sou
 		raw, _ := json.Marshal(netlasResult)
 		result.Raw = raw
 		if !session.SendResult(results, result) {
-			return nil
+			return emitted, nil
 		}
+		emitted++
 	}
 
-	return netlasResponse
+	return emitted, netlasResponse
 }
 
 func (agent *Agent) queryURL(session *sources.Session, URL string) (*http.Response, error) {

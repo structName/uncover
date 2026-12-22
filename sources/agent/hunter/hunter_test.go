@@ -112,3 +112,42 @@ func TestQueryRespectsLimitAcrossPages(t *testing.T) {
 		t.Errorf("expected 2 API calls for Limit=200 with 100/page, got %d (extra page would mean off-by-one regression)", got)
 	}
 }
+
+func TestHunterQueryAPIError(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"msg":     `{"code":401,"msg":"invalid token","data":null}`,
+		"message": `{"code":429,"message":"quota exhausted","data":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprint(w, body)
+			}))
+			defer server.Close()
+
+			session, err := sources.NewSession(
+				&sources.Keys{HunterToken: "k", BaseURLs: map[string]string{"hunter": server.URL}},
+				0, 5, 0, []string{"hunter"}, time.Second, "",
+			)
+			if err != nil {
+				t.Fatalf("new session: %v", err)
+			}
+			defer session.Close()
+
+			ch, err := (&Agent{}).Query(session, &sources.Query{Query: `ip="1.1.1.1"`, Limit: 10})
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			var errs []error
+			for r := range ch {
+				if r.Error != nil {
+					errs = append(errs, r.Error)
+				}
+			}
+			if len(errs) != 1 {
+				t.Fatalf("expected 1 error, got %v", errs)
+			}
+		})
+	}
+}

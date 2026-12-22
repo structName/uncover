@@ -2,12 +2,12 @@ package uncover
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/uncover/sources"
-	"github.com/projectdiscovery/uncover/sources/agent/binaryedge"
 	"github.com/projectdiscovery/uncover/sources/agent/censys"
 	"github.com/projectdiscovery/uncover/sources/agent/criminalip"
 	"github.com/projectdiscovery/uncover/sources/agent/driftnet"
@@ -147,8 +147,6 @@ func buildAgents(agentNames []string) []sources.Agent {
 			agents = append(agents, &google.Agent{})
 		case "odin":
 			agents = append(agents, &odin.Agent{})
-		case "binaryedge":
-			agents = append(agents, &binaryedge.Agent{})
 		case "onyphe":
 			agents = append(agents, &onyphe.Agent{})
 		case "driftnet":
@@ -197,7 +195,16 @@ queryLoop:
 			}
 			keys := s.resolveKeysForAgent()
 			if keys.Empty() && agent.Name() != "shodan-idb" {
-				gologger.Error().Msgf(agent.Name(), "agent given but keys not found")
+				err := fmt.Errorf("agent %s given but keys not found", agent.Name())
+				gologger.Error().Msgf("%s\n", err)
+				wg.Add(1)
+				go func(sourceName string, sendErr error) {
+					defer wg.Done()
+					select {
+					case megaChan <- sources.Result{Timestamp: time.Now().Unix(), Source: sourceName, Error: sendErr}:
+					case <-ctx.Done():
+					}
+				}(agent.Name(), err)
 				continue agentLabel
 			}
 			session := s.Session.CloneWithKeys(&keys).WithContext(ctx)
@@ -209,6 +216,14 @@ queryLoop:
 			})
 			if err != nil {
 				gologger.Error().Msgf("%s\n", err)
+				wg.Add(1)
+				go func(sourceName string, sendErr error) {
+					defer wg.Done()
+					select {
+					case megaChan <- sources.Result{Timestamp: time.Now().Unix(), Source: sourceName, Error: sendErr}:
+					case <-ctx.Done():
+					}
+				}(agent.Name(), err)
 				continue agentLabel
 			}
 			wg.Add(1)
@@ -296,7 +311,7 @@ func (s *Service) ExecuteWithCallback(ctx context.Context, callback func(result 
 // AllAgents returns all supported uncover Agents
 func (s *Service) AllAgents() []string {
 	return []string{
-		"shodan", "censys", "fofa", "shodan-idb", "quake", "hunter", "zoomeye", "netlas", "criminalip", "publicwww", "hunterhow", "google", "odin", "binaryedge", "onyphe", "driftnet", "greynoise",
+		"shodan", "censys", "fofa", "shodan-idb", "quake", "hunter", "zoomeye", "netlas", "criminalip", "publicwww", "hunterhow", "google", "odin", "onyphe", "driftnet", "greynoise",
 	}
 }
 

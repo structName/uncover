@@ -1,13 +1,16 @@
 package shodan
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strconv"
-
-	"errors"
+	"strings"
 
 	"github.com/projectdiscovery/uncover/sources"
 )
@@ -32,34 +35,65 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 		defer close(results)
 
 		currentPage := 1
-		var numberOfResults, totalResults int
+		var numberOfResults int
+		var reportedTotal *int
+		stopReason := ""
 		for {
 			if session.Context().Err() != nil {
+				stopReason = sources.StopReasonCanceled
 				break
+			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					stopReason = sources.StopReasonLimit
+					break
+				}
 			}
 			shodanRequest := &ShodanRequest{
 				Query: query.Query,
 				Page:  currentPage,
 			}
 
-			shodanResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, shodanRequest, results)
-
+			emitted, shodanResponse, hasTotal := agent.query(session.ResolveURL(agent.Name(), URL), session, shodanRequest, results, remaining)
 			if shodanResponse == nil {
+				stopReason = sources.StopReasonError
 				break
 			}
 			currentPage++
-			numberOfResults += len(shodanResponse.Results)
-			if totalResults == 0 {
-				totalResults = shodanResponse.Total
+			numberOfResults += emitted
+			if hasTotal && reportedTotal == nil {
+				total := shodanResponse.Total
+				reportedTotal = &total
 			}
 
-			// Shodan's /shodan/host/search returns a fixed 100 per page; the
-			// API has no page_size knob. We can only tune *when* to stop
-			// paging. Use >= (not >) so we do not request an extra page once
-			// the requested Limit / Total has been reached.
-			if numberOfResults >= query.Limit || numberOfResults >= totalResults || len(shodanResponse.Results) == 0 {
+			if hasTotal && shodanResponse.Total == 0 {
+				stopReason = sources.StopReasonExhausted
 				break
 			}
+			if reportedTotal != nil && numberOfResults >= *reportedTotal {
+				stopReason = sources.StopReasonExhausted
+				break
+			}
+			if query.Limit <= 0 || numberOfResults >= query.Limit {
+				stopReason = sources.StopReasonLimit
+				break
+			}
+			if len(shodanResponse.Results) == 0 {
+				stopReason = sources.StopReasonEmptyPage
+				break
+			}
+		}
+		if session.Context().Err() == nil {
+			session.SendResult(results, sources.Result{
+				Source: agent.Name(),
+				Summary: &sources.QuerySummary{
+					ReportedTotal: reportedTotal,
+					RawFetched:    numberOfResults,
+					StopReason:    stopReason,
+				},
+			})
 		}
 	}()
 
@@ -75,31 +109,57 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, shodanRequest
 	return session.Do(request, agent.Name())
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, shodanRequest *ShodanRequest, results chan sources.Result) *ShodanResponse {
-	// query certificates
+func (agent *Agent) query(URL string, session *sources.Session, shodanRequest *ShodanRequest, results chan sources.Result, remaining int) (int, *ShodanResponse, bool) {
 	resp, err := agent.queryURL(session, URL, shodanRequest)
 	if resp != nil && resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 
-	shodanResponse := &ShodanResponse{}
-	if err := json.NewDecoder(resp.Body).Decode(shodanResponse); err != nil {
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
+			return 0, nil, false
+		}
+		return 0, nil, false
+	}
+
+	var decoded struct {
+		Total   *int                     `json:"total"`
+		Results []map[string]interface{} `json:"matches"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 
-	for _, shodanResult := range shodanResponse.Results {
+	shodanResponse := &ShodanResponse{
+		Results: decoded.Results,
+	}
+	hasTotal := decoded.Total != nil
+	if hasTotal {
+		shodanResponse.Total = *decoded.Total
+	}
+
+	matches := shodanResponse.Results
+	if remaining > 0 && len(matches) > remaining {
+		matches = matches[:remaining]
+	}
+
+	emitted := 0
+	for _, shodanResult := range matches {
 		result := sources.Result{Source: agent.Name()}
-		if port, ok := shodanResult["port"].(float64); ok {
-			result.Port = int(port)
+		if port, ok := jsonNumberToInt(shodanResult["port"]); ok {
+			result.Port = port
 		}
 		if ip, ok := shodanResult["ip_str"].(string); ok {
 			result.IP = ip
@@ -120,15 +180,44 @@ func (agent *Agent) query(URL string, session *sources.Session, shodanRequest *S
 		if v, ok := shodanResult["data"].(string); ok && v != "" {
 			extras["data"] = v
 		}
-		if http, ok := shodanResult["http"].(map[string]interface{}); ok {
-			if v, ok := http["title"].(string); ok && v != "" {
+		if v, ok := shodanResult["asn"].(string); ok && strings.TrimSpace(v) != "" {
+			extras["asn"] = strings.TrimSpace(v)
+		}
+		if v, ok := shodanResult["org"].(string); ok && strings.TrimSpace(v) != "" {
+			extras["org"] = strings.TrimSpace(v)
+		}
+		if v, ok := shodanResult["timestamp"].(string); ok && strings.TrimSpace(v) != "" {
+			extras["timestamp"] = strings.TrimSpace(v)
+		}
+		if httpData, ok := shodanResult["http"].(map[string]interface{}); ok {
+			if v, ok := httpData["title"].(string); ok && v != "" {
 				extras["http.title"] = v
 			}
-			if v, ok := http["server"].(string); ok && v != "" {
+			if v, ok := httpData["server"].(string); ok && v != "" {
 				extras["http.server"] = v
 			}
-			if v, ok := http["status"].(float64); ok {
-				extras["http.status"] = strconv.Itoa(int(v))
+			if v, ok := jsonNumberToInt(httpData["status"]); ok {
+				extras["http.status"] = strconv.Itoa(v)
+			}
+			if fav, ok := httpData["favicon"].(map[string]interface{}); ok {
+				if hashStr := normalizeShodanIntString(fav["hash"]); hashStr != "" {
+					extras["http.favicon.hash"] = hashStr
+				}
+			}
+		}
+		if sslData, ok := shodanResult["ssl"].(map[string]interface{}); ok {
+			if certData, ok := sslData["cert"].(map[string]interface{}); ok {
+				if serial := normalizeShodanCertSerial(certData["serial"]); serial != "" {
+					extras["ssl.cert.serial"] = serial
+				}
+				if subject, ok := certData["subject"].(map[string]interface{}); ok {
+					if cn := pickStringMap(subject, "CN", "cn"); cn != "" {
+						extras["ssl.cert.subject.cn"] = cn
+					}
+					if org := pickStringMap(subject, "O", "o"); org != "" {
+						extras["ssl.cert.subject.o"] = org
+					}
+				}
 			}
 		}
 		if loc, ok := shodanResult["location"].(map[string]interface{}); ok {
@@ -145,11 +234,105 @@ func (agent *Agent) query(URL string, session *sources.Session, shodanRequest *S
 		raw, _ := json.Marshal(shodanResult)
 		result.Raw = raw
 		if !session.SendResult(results, result) {
-			return nil
+			return emitted, nil, hasTotal
 		}
+		emitted++
 	}
 
-	return shodanResponse
+	return emitted, shodanResponse, hasTotal
+}
+
+func jsonNumberToInt(v interface{}) (int, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+		if f, err := n.Float64(); err == nil {
+			return int(f), true
+		}
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	}
+	return 0, false
+}
+
+func normalizeShodanIntString(v interface{}) string {
+	switch val := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(val.String())
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return strconv.FormatInt(i, 10)
+		}
+	case string:
+		s := strings.TrimSpace(val)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return strconv.FormatInt(i, 10)
+		}
+	case float64:
+		return strconv.FormatInt(int64(val), 10)
+	case int:
+		return strconv.Itoa(val)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	}
+	return ""
+}
+
+func normalizeShodanCertSerial(v interface{}) string {
+	switch val := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(val.String())
+		if s == "" {
+			return ""
+		}
+		if bi, ok := new(big.Int).SetString(s, 10); ok && bi.Sign() >= 0 {
+			return bi.Text(16)
+		}
+		return s
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return ""
+		}
+		if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+			cleaned := strings.ReplaceAll(s[2:], ":", "")
+			if bi, ok := new(big.Int).SetString(cleaned, 16); ok && bi.Sign() >= 0 {
+				return bi.Text(16)
+			}
+			return strings.ToLower(cleaned)
+		}
+		if strings.Contains(s, ":") {
+			cleaned := strings.ReplaceAll(s, ":", "")
+			if bi, ok := new(big.Int).SetString(cleaned, 16); ok && bi.Sign() >= 0 {
+				return bi.Text(16)
+			}
+			return strings.ToLower(cleaned)
+		}
+		if bi, ok := new(big.Int).SetString(s, 10); ok && bi.Sign() >= 0 {
+			return bi.Text(16)
+		}
+		if bi, ok := new(big.Int).SetString(s, 16); ok && bi.Sign() >= 0 {
+			return bi.Text(16)
+		}
+		return strings.ToLower(s)
+	}
+	return ""
+}
+
+func pickStringMap(m map[string]interface{}, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 type ShodanRequest struct {

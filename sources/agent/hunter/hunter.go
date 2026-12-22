@@ -64,11 +64,22 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 		defer close(results)
 
 		numberOfResults := 0
+		var reportedTotal *int
+		stopReason := ""
 		page := 1
 		pageSize := sources.ClampPageSize(query.Limit, Size)
 		for {
 			if session.Context().Err() != nil {
+				stopReason = sources.StopReasonCanceled
 				break
+			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					stopReason = sources.StopReasonLimit
+					break
+				}
 			}
 			hunterRequest := &Request{
 				ApiKey:     session.Keys.HunterToken,
@@ -81,32 +92,59 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 				StartTime:  StartTime,
 				EndTime:    EndTime,
 			}
-			hunterResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, hunterRequest, results)
+			emitted, hunterResponse, hasTotal := agent.query(session.ResolveURL(agent.Name(), URL), session, hunterRequest, results, remaining)
 
 			if hunterResponse == nil {
+				stopReason = sources.StopReasonError
 				break
 			}
 
-			numberOfResults += len(hunterResponse.Data.Arr)
+			numberOfResults += emitted
 			page++
-
-			if numberOfResults >= query.Limit || hunterResponse.Data.Total == 0 || len(hunterResponse.Data.Arr) == 0 {
-				break
+			if hasTotal && reportedTotal == nil {
+				total := hunterResponse.Data.Total
+				reportedTotal = &total
 			}
 
+			if hasTotal && hunterResponse.Data.Total == 0 {
+				stopReason = sources.StopReasonExhausted
+				break
+			}
+			if reportedTotal != nil && numberOfResults >= *reportedTotal {
+				stopReason = sources.StopReasonExhausted
+				break
+			}
+			if query.Limit <= 0 || numberOfResults >= query.Limit {
+				stopReason = sources.StopReasonLimit
+				break
+			}
+			if len(hunterResponse.Data.Arr) == 0 {
+				stopReason = sources.StopReasonEmptyPage
+				break
+			}
+		}
+		if session.Context().Err() == nil {
+			session.SendResult(results, sources.Result{
+				Source: agent.Name(),
+				Summary: &sources.QuerySummary{
+					ReportedTotal: reportedTotal,
+					RawFetched:    numberOfResults,
+					StopReason:    stopReason,
+				},
+			})
 		}
 	}()
 
 	return results, nil
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *Request, results chan sources.Result) *Response {
+func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *Request, results chan sources.Result, remaining int) (int, *Response, bool) {
 	resp, err := agent.queryURL(session, URL, hunterRequest)
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 
 	hunterResponse := &Response{}
@@ -118,20 +156,45 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 	}()
 	if readErr != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 	if err := json.Unmarshal(respBodyBytes, hunterResponse); err != nil {
 		result := sources.Result{Source: agent.Name(), Error: err}
 		result.Raw = respBodyBytes
 		if !session.SendResult(results, result) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
-	if hunterResponse.Code == http.StatusOK && hunterResponse.Data.Total > 0 {
+	if hunterResponse.Code != http.StatusOK {
+		msg := strings.TrimSpace(hunterResponse.Msg)
+		if msg == "" {
+			msg = strings.TrimSpace(hunterResponse.Message)
+		}
+		session.SendResult(results, sources.Result{
+			Source: agent.Name(),
+			Raw:    respBodyBytes,
+			Error:  fmt.Errorf("hunter error (code %d): %s", hunterResponse.Code, msg),
+		})
+		return 0, nil, false
+	}
+
+	var totalProbe struct {
+		Data *struct {
+			Total *int `json:"total"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(respBodyBytes, &totalProbe)
+	hasTotal := totalProbe.Data != nil && totalProbe.Data.Total != nil
+
+	emitted := 0
+	if hunterResponse.Data.Total > 0 {
 		for _, hunterResult := range hunterResponse.Data.Arr {
+			if remaining > 0 && emitted >= remaining {
+				break
+			}
 			result := sources.Result{Source: agent.Name()}
 			result.IP = hunterResult.IP
 			result.Port = hunterResult.Port
@@ -170,12 +233,13 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 			raw, _ := json.Marshal(hunterResult)
 			result.Raw = raw
 			if !session.SendResult(results, result) {
-				return nil
+				return emitted, nil, hasTotal
 			}
+			emitted++
 		}
 	}
 
-	return hunterResponse
+	return emitted, hunterResponse, hasTotal
 }
 
 func (agent *Agent) queryURL(session *sources.Session, URL string, hunterRequest *Request) (*http.Response, error) {

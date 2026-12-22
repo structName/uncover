@@ -70,3 +70,84 @@ func TestQueryRespectsLimitWithSinglePage(t *testing.T) {
 		t.Errorf("expected pagesize=30 sent to ZoomEye, got %d", got)
 	}
 }
+
+func TestZoomEyeQueryAPIErrorAndLimitTrim(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"non_60000_code": `{"code":60001,"message":"quota exceeded","data":[]}`,
+		"error_field":    `{"error":"invalid api key"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+
+			session, err := sources.NewSession(
+				&sources.Keys{ZoomEyeToken: "k", BaseURLs: map[string]string{"zoomeye": server.URL}},
+				0, 5, 0, []string{"zoomeye"}, time.Second, "",
+			)
+			if err != nil {
+				t.Fatalf("new session: %v", err)
+			}
+			defer session.Close()
+
+			ch, err := (&Agent{}).Query(session, &sources.Query{Query: "port:80", Limit: 10})
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			var errs []error
+			for r := range ch {
+				if r.Error != nil {
+					errs = append(errs, r.Error)
+				}
+			}
+			if len(errs) != 1 {
+				t.Fatalf("expected 1 error for %s, got %v", name, errs)
+			}
+		})
+	}
+
+	t.Run("code 60000 trims within page and emits summary", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var rows []string
+			for i := 0; i < 20; i++ {
+				rows = append(rows, fmt.Sprintf(`{"ip":"1.1.1.%d","port":80,"hostname":"h%d"}`, i, i))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"code":60000,"message":"success","total":100,"data":[%s]}`, strings.Join(rows, ","))
+		}))
+		defer server.Close()
+
+		session, err := sources.NewSession(
+			&sources.Keys{ZoomEyeToken: "k", BaseURLs: map[string]string{"zoomeye": server.URL}},
+			0, 5, 0, []string{"zoomeye"}, time.Second, "",
+		)
+		if err != nil {
+			t.Fatalf("new session: %v", err)
+		}
+		defer session.Close()
+
+		ch, err := (&Agent{}).Query(session, &sources.Query{Query: "port:80", Limit: 7})
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		var n int
+		var summary *sources.QuerySummary
+		for r := range ch {
+			if r.Error != nil {
+				t.Fatalf("unexpected error: %v", r.Error)
+			}
+			if r.Summary != nil {
+				summary = r.Summary
+				continue
+			}
+			n++
+		}
+		if n != 7 || summary == nil || summary.ReportedTotal == nil || *summary.ReportedTotal != 100 || summary.StopReason != sources.StopReasonLimit {
+			t.Fatalf("n=%d summary=%+v", n, summary)
+		}
+	})
+}

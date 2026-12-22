@@ -115,3 +115,77 @@ func TestQueryStopsAtLimitNoExtraPage(t *testing.T) {
 		t.Errorf("expected 2 API calls for Limit=200 with 100/page, got %d (extra page = off-by-one regression)", got)
 	}
 }
+
+func TestQuakeQueryAPIErrorCodesAndSummary(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"string_code":  `{"code":"q3007","message":"insufficient credits","data":[]}`,
+		"numeric_code": `{"code":3005,"message":"rate limited","data":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+
+			session, err := sources.NewSession(
+				&sources.Keys{QuakeToken: "k", BaseURLs: map[string]string{"quake": server.URL}},
+				0, 5, 0, []string{"quake"}, time.Second, "",
+			)
+			if err != nil {
+				t.Fatalf("new session: %v", err)
+			}
+			defer session.Close()
+
+			ch, err := (&Agent{}).Query(session, &sources.Query{Query: "port:80", Limit: 10})
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			var errs []error
+			for r := range ch {
+				if r.Error != nil {
+					errs = append(errs, r.Error)
+				}
+			}
+			if len(errs) != 1 {
+				t.Fatalf("expected 1 error for %s, got %v", name, errs)
+			}
+		})
+	}
+
+	t.Run("numeric zero success with true zero total", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"message":"Successful.","data":[],"meta":{"pagination":{"count":0,"total":0}}}`))
+		}))
+		defer server.Close()
+
+		session, err := sources.NewSession(
+			&sources.Keys{QuakeToken: "k", BaseURLs: map[string]string{"quake": server.URL}},
+			0, 5, 0, []string{"quake"}, time.Second, "",
+		)
+		if err != nil {
+			t.Fatalf("new session: %v", err)
+		}
+		defer session.Close()
+
+		ch, err := (&Agent{}).Query(session, &sources.Query{Query: "port:80", Limit: 10})
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		var summary *sources.QuerySummary
+		for r := range ch {
+			if r.Error != nil {
+				t.Fatalf("unexpected error: %v", r.Error)
+			}
+			if r.Summary != nil {
+				summary = r.Summary
+			}
+		}
+		if summary == nil || summary.ReportedTotal == nil || *summary.ReportedTotal != 0 || summary.StopReason != sources.StopReasonExhausted {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+	})
+}

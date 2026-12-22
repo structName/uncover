@@ -1,6 +1,11 @@
 package zoomeye
 
+import "encoding/json"
+
 type ZoomEyeResponse struct {
+	Code    json.RawMessage `json:"code"`
+	Message string          `json:"message"`
+	Error   json.RawMessage `json:"error"`
 	Total   int             `json:"total"`
 	Results []ZoomEyeResult `json:"data"`
 }

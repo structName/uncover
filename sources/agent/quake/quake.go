@@ -57,12 +57,23 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 		defer close(results)
 
 		numberOfResults := 0
+		var reportedTotal *int
+		stopReason := ""
 		pageSize := sources.ClampPageSize(query.Limit, Size)
 		include := resolveInclude(query.Include)
 
 		for {
 			if session.Context().Err() != nil {
+				stopReason = sources.StopReasonCanceled
 				break
+			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					stopReason = sources.StopReasonLimit
+					break
+				}
 			}
 			quakeRequest := &Request{
 				Query:       query.Query,
@@ -74,28 +85,41 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 				EndTime:     EndTime,
 				Include:     include,
 			}
-			quakeResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, quakeRequest, results)
+			emitted, quakeResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, quakeRequest, results, remaining)
 
 			if quakeResponse == nil {
+				stopReason = sources.StopReasonError
 				break
 			}
 
+			numberOfResults += emitted
+			if quakeResponse.Meta.Pagination.Total != nil && reportedTotal == nil {
+				total := *quakeResponse.Meta.Pagination.Total
+				reportedTotal = &total
+			}
+
+			if reportedTotal != nil && (*reportedTotal == 0 || numberOfResults >= *reportedTotal) {
+				stopReason = sources.StopReasonExhausted
+				break
+			}
+			if query.Limit <= 0 || numberOfResults >= query.Limit {
+				stopReason = sources.StopReasonLimit
+				break
+			}
 			if len(quakeResponse.Data) == 0 {
+				stopReason = sources.StopReasonEmptyPage
 				break
 			}
-
-			numberOfResults += len(quakeResponse.Data)
-
-			// Stop after consuming this page if we've reached the requested
-			// limit or exhausted the upstream total. Increment-then-check
-			// (with >=) avoids the prior off-by-one where an extra page was
-			// always fetched after the limit had been reached.
-			if numberOfResults >= query.Limit {
-				break
-			}
-			if quakeResponse.Meta.Pagination.Count > 0 && numberOfResults >= quakeResponse.Meta.Pagination.Total {
-				break
-			}
+		}
+		if session.Context().Err() == nil {
+			session.SendResult(results, sources.Result{
+				Source: agent.Name(),
+				Summary: &sources.QuerySummary{
+					ReportedTotal: reportedTotal,
+					RawFetched:    numberOfResults,
+					StopReason:    stopReason,
+				},
+			})
 		}
 	}()
 
@@ -120,35 +144,45 @@ func resolveInclude(requestInclude []string) []string {
 	return out
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Request, results chan sources.Result) *Response {
+func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Request, results chan sources.Result, remaining int) (int, *Response) {
 	resp, err := agent.queryURL(session, URL, quakeRequest)
 	if resp != nil && resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
 	}
 
 	quakeResponse := &Response{}
 	respdata, err := io.ReadAll(resp.Body)
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: fmt.Errorf("failed to read quake response: %w", err)}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
 	}
 	if err := json.NewDecoder(bytes.NewReader(respdata)).Decode(quakeResponse); err != nil {
 		errx := errorutil.NewWithErr(err).Msgf("failed to decode quake response: %v", err)
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: errx}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
+	}
+	if codeErr := quakeCodeError(quakeResponse.Code, quakeResponse.Message); codeErr != nil {
+		session.SendResult(results, sources.Result{Source: agent.Name(), Error: codeErr})
+		return 0, nil
 	}
 
-	for _, qr := range quakeResponse.Data {
+	rows := quakeResponse.Data
+	if remaining > 0 && len(rows) > remaining {
+		rows = rows[:remaining]
+	}
+
+	emitted := 0
+	for _, qr := range rows {
 		result := sources.Result{Source: agent.Name()}
 		result.IP = qr.IP
 		result.Port = qr.Port
@@ -194,11 +228,45 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 		raw, _ := json.Marshal(qr)
 		result.Raw = raw
 		if !session.SendResult(results, result) {
-			return nil
+			return emitted, nil
 		}
+		emitted++
 	}
 
-	return quakeResponse
+	return emitted, quakeResponse
+}
+
+func quakeCodeError(raw json.RawMessage, message string) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	msg := strings.TrimSpace(message)
+	var num int
+	if err := json.Unmarshal(trimmed, &num); err == nil {
+		if num == 0 {
+			return nil
+		}
+		if msg != "" {
+			return fmt.Errorf("quake error (code %d): %s", num, msg)
+		}
+		return fmt.Errorf("quake error (code %d)", num)
+	}
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err == nil {
+		s := strings.TrimSpace(str)
+		if s == "" || s == "0" {
+			return nil
+		}
+		if msg != "" {
+			return fmt.Errorf("quake error (code %s): %s", s, msg)
+		}
+		return fmt.Errorf("quake error (code %s)", s)
+	}
+	if msg != "" {
+		return fmt.Errorf("quake error (code %s): %s", string(trimmed), msg)
+	}
+	return fmt.Errorf("quake error (code %s)", string(trimmed))
 }
 
 func (agent *Agent) queryURL(session *sources.Session, URL string, quakeRequest *Request) (*http.Response, error) {

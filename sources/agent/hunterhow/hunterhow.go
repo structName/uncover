@@ -31,24 +31,27 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 		defer close(results)
 
 		numberOfResults := 0
-
 		pageQuery := 1
+		pageSize := sources.ClampPageSize(query.Limit, Size)
 
 		for {
 			if session.Context().Err() != nil {
 				break
 			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					break
+				}
+			}
 			hunterhowRequest := &Request{
 				Query:    query.Query,
-				PageSize: Size, // max size is 100
+				PageSize: pageSize,
 				Page:     pageQuery,
 			}
 
-			if numberOfResults > query.Limit {
-				break
-			}
-
-			hunterhowResponse := agent.query(hunterhowRequest.buildURL(session.ResolveBaseURL(agent.Name(), baseURL), session.Keys.HunterHowToken), session, results)
+			hunterhowResponse := agent.query(hunterhowRequest.buildURL(session.ResolveBaseURL(agent.Name(), baseURL), session.Keys.HunterHowToken), session, results, remaining)
 
 			if hunterhowResponse == nil {
 				break
@@ -59,14 +62,17 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 			}
 
 			numberOfResults += len(hunterhowResponse)
-			pageQuery += 1
+			pageQuery++
+			if query.Limit <= 0 || numberOfResults >= query.Limit {
+				break
+			}
 		}
 	}()
 
 	return results, nil
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, results chan sources.Result) []string {
+func (agent *Agent) query(URL string, session *sources.Session, results chan sources.Result, remaining int) []string {
 	resp, err := agent.queryURL(session, URL)
 	if resp != nil && resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
@@ -95,6 +101,9 @@ func (agent *Agent) query(URL string, session *sources.Session, results chan sou
 
 	var lines []string
 	for _, data := range apiResponse.Data.List {
+		if remaining > 0 && len(lines) >= remaining {
+			break
+		}
 		result := sources.Result{Source: agent.Name()}
 		result.Host = data.Domain
 		result.IP = data.IP

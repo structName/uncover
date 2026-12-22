@@ -3,10 +3,12 @@ package sources
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/projectdiscovery/ratelimit"
@@ -31,7 +33,6 @@ var DefaultRateLimits = map[string]*ratelimit.Options{
 	"hunterhow":  {Key: "hunterhow", MaxCount: 1, Duration: 3 * time.Second},
 	"google":     {Key: "google", MaxCount: 1, Duration: 3 * time.Second},
 	"odin":       {Key: "odin", MaxCount: 1, Duration: time.Second},
-	"binaryedge": {Key: "binaryedge", MaxCount: 1, Duration: time.Second},
 	"onyphe":     {Key: "onyphe", MaxCount: 1, Duration: time.Second},
 	"driftnet":   {Key: "driftnet", MaxCount: 5, Duration: time.Second},
 	"greynoise":  {Key: "greynoise", MaxCount: 1, Duration: time.Second},
@@ -130,7 +131,7 @@ func NewSession(keys *Keys, retryMax, timeout, rateLimit int, engines []string, 
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 100,
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
+			MinVersion: tls.VersionTLS12,
 		},
 		ResponseHeaderTimeout: time.Duration(timeout) * time.Second,
 		Proxy: func(req *http.Request) (*url.URL, error) {
@@ -144,8 +145,9 @@ func NewSession(keys *Keys, retryMax, timeout, rateLimit int, engines []string, 
 	}
 
 	httpclient := &http.Client{
-		Transport: Transport,
-		Timeout:   time.Duration(timeout) * time.Second,
+		Transport:     Transport,
+		Timeout:       time.Duration(timeout) * time.Second,
+		CheckRedirect: checkRedirect,
 	}
 
 	options := retryablehttp.Options{RetryMax: retryMax}
@@ -226,8 +228,142 @@ func (s *Session) Do(request *retryablehttp.Request, source string) (*http.Respo
 			_ = resp.Body.Close()
 			resp.Body = http.NoBody
 		}
-		requestURL, _ := url.QueryUnescape(request.String())
-		return resp, fmt.Errorf("unexpected status code %d received from %s", resp.StatusCode, requestURL)
+		return resp, fmt.Errorf("unexpected status code %d received from %s", resp.StatusCode, redactedRequestURL(request))
 	}
 	return resp, nil
+}
+
+var credentialQueryParams = map[string]struct{}{
+	"key":     {},
+	"api-key": {},
+	"apikey":  {},
+	"api_key": {},
+	"token":   {},
+	"secret":  {},
+}
+
+func redactedRequestURL(request *retryablehttp.Request) string {
+	if request == nil {
+		return ""
+	}
+	parsed, err := url.Parse(request.String())
+	if err != nil {
+		return ""
+	}
+	query := parsed.Query()
+	for name, values := range query {
+		if _, ok := credentialQueryParams[strings.ToLower(name)]; !ok {
+			continue
+		}
+		for i := range values {
+			values[i] = "xxxxx"
+		}
+	}
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+var redirectSafeHeaders = map[string]struct{}{
+	"Accept":          {},
+	"Accept-Encoding": {},
+	"Accept-Language": {},
+	"Content-Type":    {},
+	"User-Agent":      {},
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 || req == nil || req.URL == nil || via[0] == nil || via[0].URL == nil {
+		return nil
+	}
+	if !redirectChainSameOrigin(req, via) {
+		if requestHasBody(req) || requestHasBody(via[0]) {
+			return errors.New("cross-origin redirect with request body denied")
+		}
+		for name := range req.Header {
+			if _, ok := redirectSafeHeaders[http.CanonicalHeaderKey(name)]; !ok {
+				delete(req.Header, name)
+			}
+		}
+	}
+	return nil
+}
+
+func redirectChainSameOrigin(req *http.Request, via []*http.Request) bool {
+	origin := via[0].URL
+	for _, hop := range via[1:] {
+		if hop == nil || !sameRedirectOrigin(hop.URL, origin) {
+			return false
+		}
+	}
+	return sameRedirectOrigin(req.URL, origin)
+}
+
+func sameRedirectOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := asciiLower(a.Scheme)
+	schemeB := asciiLower(b.Scheme)
+	if schemeA == "" || schemeA != schemeB {
+		return false
+	}
+	hostA := asciiLower(a.Hostname())
+	hostB := asciiLower(b.Hostname())
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	return effectiveRedirectPort(a, schemeA) == effectiveRedirectPort(b, schemeB)
+}
+
+func effectiveRedirectPort(u *url.URL, scheme string) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch scheme {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func asciiLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+func requestHasBody(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.ContentLength > 0 {
+		return true
+	}
+	if r.Body != nil && r.Body != http.NoBody {
+		return true
+	}
+	if r.GetBody != nil && r.Body != http.NoBody {
+		return true
+	}
+	return false
 }

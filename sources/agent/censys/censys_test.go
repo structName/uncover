@@ -133,3 +133,97 @@ func TestQueryStopsAtLimitNoExtraPage(t *testing.T) {
 		t.Errorf("expected 2 API calls for Limit=200 with 100/page, got %d (extra page = off-by-one regression)", got)
 	}
 }
+
+func TestQuerySkipsNonWebpropertyHitsAndCountsSkipped(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"hits":[{"host_v1":{"resource":{"ip":"9.9.9.9"}}},{"certificate_v1":{"resource":{"fingerprint_sha256":"abc"}}},{"webproperty_v1":{"resource":{"endpoints":[{"ip":"1.1.1.1","hostname":"a.example.com","port":443}]}}}],"next_page_token":"","total_hits":3}}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{
+			CensysToken: "test-token",
+			CensysOrgId: "test-org",
+			BaseURLs:    map[string]string{"censys": server.URL},
+		},
+		0, 10, 0, []string{"censys"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: "web", Limit: 10})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var items []sources.Result
+	var summary *sources.QuerySummary
+	for res := range ch {
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+		if res.Summary != nil {
+			summary = res.Summary
+			continue
+		}
+		items = append(items, res)
+	}
+	if len(items) != 1 || items[0].IP != "1.1.1.1" {
+		t.Fatalf("unexpected items: %+v", items)
+	}
+	if summary == nil || summary.SkippedHits != 2 || summary.RawFetched != 1 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+}
+
+func TestQueryLimitCountsEmittedEndpointsAndEmitsSummary(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"hits":[{"webproperty_v1":{"resource":{"endpoints":[{"ip":"1.1.1.1","port":443},{"ip":"1.1.1.2","port":443},{"ip":"1.1.1.3","port":80}]}}},{"webproperty_v1":{"resource":{"endpoints":[{"ip":"1.1.1.4","port":443},{"ip":"1.1.1.5","port":443},{"ip":"1.1.1.6","port":80}]}}}],"next_page_token":"","total_hits":2}}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{
+			CensysToken: "test-token",
+			CensysOrgId: "test-org",
+			BaseURLs:    map[string]string{"censys": server.URL},
+		},
+		0, 10, 0, []string{"censys"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: "web", Limit: 4})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var count int
+	var summary *sources.QuerySummary
+	for res := range ch {
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+		if res.Summary != nil {
+			summary = res.Summary
+			continue
+		}
+		count++
+	}
+	if count != 4 {
+		t.Fatalf("count=%d, want 4", count)
+	}
+	if summary == nil || summary.RawFetched != 4 || summary.StopReason != sources.StopReasonLimit {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+}

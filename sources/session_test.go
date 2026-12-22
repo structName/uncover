@@ -293,3 +293,113 @@ func TestNewSessionDuplicateEnginesDoNotLeakGoroutines(t *testing.T) {
 	}
 	require.LessOrEqual(t, runtime.NumGoroutine(), baseline)
 }
+
+func TestSessionErrorRedactsCredentialParams(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	session, err := NewSession(&Keys{}, 0, 5, 0, []string{"shodan"}, time.Second, "")
+	require.NoError(t, err)
+	defer session.Close()
+
+	request, err := retryablehttp.NewRequest(http.MethodGet,
+		server.URL+"/search?key=SECRET-TOKEN&query=visible-term&api-key=ANOTHER-SECRET", nil)
+	require.NoError(t, err)
+
+	_, err = session.Do(request, "shodan")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "SECRET-TOKEN")
+	require.NotContains(t, err.Error(), "ANOTHER-SECRET")
+	require.Contains(t, err.Error(), "visible-term")
+	require.Contains(t, err.Error(), "401")
+}
+
+func TestSessionVerifiesTLS(t *testing.T) {
+	var requests atomic.Int64
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+	}))
+	defer ts.Close()
+
+	session, err := NewSession(&Keys{}, 0, 5, 0, []string{"shodan"}, time.Second, "")
+	require.NoError(t, err)
+	defer session.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, ts.URL+"/?key=test-key", nil)
+	require.NoError(t, err)
+	_, err = session.Do(req, "shodan")
+	require.ErrorContains(t, err, "certificate")
+	require.Zero(t, requests.Load())
+}
+
+func TestSessionDefaultClientStripsCrossOriginRedirectHeadersAndRejectsBody(t *testing.T) {
+	var gotOther http.Header
+	otherServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotOther = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherServer.Close()
+	_, otherPort, err := net.SplitHostPort(otherServer.Listener.Addr().String())
+	require.NoError(t, err)
+
+	var gotSame http.Header
+	originServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/done", http.StatusFound)
+		case "/done":
+			gotSame = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+		case "/cross":
+			http.Redirect(w, r, "http://other.test:"+otherPort+"/stolen", http.StatusFound)
+		case "/cross-post":
+			http.Redirect(w, r, "http://other.test:"+otherPort+"/stolen", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer originServer.Close()
+
+	session, err := NewSession(&Keys{}, 0, 5, 0, []string{"quake"}, time.Second, "")
+	require.NoError(t, err)
+	defer session.Close()
+
+	transport, ok := session.Client.HTTPClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	transport.Proxy = nil
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.HasPrefix(addr, "other.test:") {
+			addr = otherServer.Listener.Addr().String()
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+
+	reqSame, err := retryablehttp.NewRequest(http.MethodGet, originServer.URL+"/same?key=secret-q", nil)
+	require.NoError(t, err)
+	reqSame.Header.Set("X-QuakeToken", "s3cr3t")
+	reqSame.Header.Set("User-Agent", "uncover-test")
+	resp, err := session.Do(reqSame, "quake")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, "s3cr3t", gotSame.Get("X-QuakeToken"))
+
+	reqCross, err := retryablehttp.NewRequest(http.MethodGet, originServer.URL+"/cross?key=secret-q", nil)
+	require.NoError(t, err)
+	reqCross.Header.Set("X-QuakeToken", "s3cr3t")
+	reqCross.Header.Set("API-KEY", "api-s3cr3t")
+	reqCross.Header.Set("User-Agent", "uncover-test")
+	resp, err = session.Do(reqCross, "quake")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Empty(t, gotOther.Get("X-QuakeToken"))
+	require.Empty(t, gotOther.Get("API-KEY"))
+	require.Empty(t, gotOther.Get("Referer"))
+	require.Equal(t, "uncover-test", gotOther.Get("User-Agent"))
+
+	reqPost, err := retryablehttp.NewRequest(http.MethodPost, originServer.URL+"/cross-post", strings.NewReader(`{"q":"x"}`))
+	require.NoError(t, err)
+	reqPost.Header.Set("X-QuakeToken", "s3cr3t")
+	_, err = session.Do(reqPost, "quake")
+	require.Error(t, err)
+}

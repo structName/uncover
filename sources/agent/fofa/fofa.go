@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -16,7 +17,10 @@ import (
 )
 
 const (
-	URL = "https://fofa.info/api/v1/search/all?key=%s&qbase64=%s&fields=%s&page=%d&size=%d&full=%t"
+	URL               = "https://fofa.info/api/v1/search/all?key=%s&qbase64=%s&fields=%s&page=%d&size=%d&full=%t"
+	MaxTotalResults   = 10000
+	CertBannerMaxSize = 2000
+	BodyMaxSize       = 500
 )
 
 var (
@@ -55,12 +59,23 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 		defer close(results)
 
 		var numberOfResults int
+		var reportedTotal *int
+		stopReason := ""
 		page := 1
-		pageSize := sources.ClampPageSize(query.Limit, MaxPageSize)
 		fields := resolveFields(query.Fields)
+		pageSize := sources.ClampPageSize(query.Limit, maxPageSizeForFields(fields))
 		for {
 			if session.Context().Err() != nil {
+				stopReason = sources.StopReasonCanceled
 				break
+			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					stopReason = sources.StopReasonLimit
+					break
+				}
 			}
 			fofaRequest := &FofaRequest{
 				Query:  query.Query,
@@ -69,21 +84,72 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 				Page:   page,
 				Full:   Full,
 			}
-			fofaResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, fofaRequest, results)
-
+			emitted, fofaResponse, hasSize := agent.queryPage(session.ResolveURL(agent.Name(), URL), session, fofaRequest, results, remaining)
 			if fofaResponse == nil {
+				stopReason = sources.StopReasonError
 				break
 			}
-			numberOfResults += len(fofaResponse.Results)
+			numberOfResults += emitted
 			page++
-			size := fofaResponse.Size
-			if size == 0 || numberOfResults >= query.Limit || len(fofaResponse.Results) == 0 || numberOfResults > size {
+			if hasSize && reportedTotal == nil {
+				total := fofaResponse.Size
+				reportedTotal = &total
+			}
+			if hasSize && fofaResponse.Size == 0 {
+				stopReason = sources.StopReasonExhausted
 				break
 			}
+			if numberOfResults >= MaxTotalResults {
+				stopReason = sources.StopReasonEngineCap
+				break
+			}
+			if hasSize && numberOfResults >= fofaResponse.Size {
+				if fofaResponse.Size >= MaxTotalResults {
+					stopReason = sources.StopReasonEngineCap
+				} else {
+					stopReason = sources.StopReasonExhausted
+				}
+				break
+			}
+			if query.Limit <= 0 || numberOfResults >= query.Limit {
+				stopReason = sources.StopReasonLimit
+				break
+			}
+			if len(fofaResponse.Results) == 0 {
+				stopReason = sources.StopReasonEmptyPage
+				break
+			}
+		}
+		if session.Context().Err() == nil {
+			session.SendResult(results, sources.Result{
+				Source: agent.Name(),
+				Summary: &sources.QuerySummary{
+					ReportedTotal: reportedTotal,
+					RawFetched:    numberOfResults,
+					StopReason:    stopReason,
+				},
+			})
 		}
 	}()
 
 	return results, nil
+}
+
+func maxPageSizeForFields(fields string) int {
+	maxSize := MaxPageSize
+	for _, field := range parseFieldOrder(fields) {
+		switch field {
+		case "body":
+			if maxSize > BodyMaxSize {
+				maxSize = BodyMaxSize
+			}
+		case "cert", "banner":
+			if maxSize > CertBannerMaxSize {
+				maxSize = CertBannerMaxSize
+			}
+		}
+	}
+	return maxSize
 }
 
 // resolveFields prefers the request-scoped fields parameter; empty falls back
@@ -101,7 +167,7 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, fofaRequest *
 	fofaURL := fmt.Sprintf(
 		URL,
 		session.Keys.FofaKey,
-		base64Query,
+		url.QueryEscape(base64Query),
 		fields,
 		fofaRequest.Page,
 		fofaRequest.Size,
@@ -116,12 +182,17 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, fofaRequest *
 }
 
 func (agent *Agent) query(URL string, session *sources.Session, fofaRequest *FofaRequest, results chan sources.Result) *FofaResponse {
+	_, resp, _ := agent.queryPage(URL, session, fofaRequest, results, 0)
+	return resp
+}
+
+func (agent *Agent) queryPage(URL string, session *sources.Session, fofaRequest *FofaRequest, results chan sources.Result, remaining int) (int, *FofaResponse, bool) {
 	resp, err := agent.queryURL(session, URL, fofaRequest)
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 	defer func(Body io.ReadCloser) {
 		if bodyCloseErr := Body.Close(); bodyCloseErr != nil {
@@ -133,9 +204,9 @@ func (agent *Agent) query(URL string, session *sources.Session, fofaRequest *Fof
 	respBodyBytes, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 	if err := json.Unmarshal(respBodyBytes, fofaResponse); err != nil {
 		result := sources.Result{
@@ -144,23 +215,33 @@ func (agent *Agent) query(URL string, session *sources.Session, fofaRequest *Fof
 			Error:  fmt.Errorf("failed to decode fofa response: %w", err),
 		}
 		if !session.SendResult(results, result) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
 	if fofaResponse.Error {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: fmt.Errorf("%s", fofaResponse.ErrMsg)}) {
-			return nil
+			return 0, nil, false
 		}
-		return nil
+		return 0, nil, false
 	}
+
+	var sizeProbe struct {
+		Size *int `json:"size"`
+	}
+	_ = json.Unmarshal(respBodyBytes, &sizeProbe)
+	hasSize := sizeProbe.Size != nil
 
 	fields := strings.TrimSpace(fofaRequest.Fields)
 	if fields == "" {
 		fields = Fields
 	}
 	fieldOrder := parseFieldOrder(fields)
+	emitted := 0
 	for _, fofaResult := range fofaResponse.Results {
+		if remaining > 0 && emitted >= remaining {
+			break
+		}
 		result := sources.Result{Source: agent.Name()}
 		extras := make(map[string]string, len(fieldOrder))
 		for index, field := range fieldOrder {
@@ -188,10 +269,11 @@ func (agent *Agent) query(URL string, session *sources.Session, fofaRequest *Fof
 		raw, _ := json.Marshal(fofaResult)
 		result.Raw = raw
 		if !session.SendResult(results, result) {
-			return nil
+			return emitted, nil, hasSize
 		}
+		emitted++
 	}
-	return fofaResponse
+	return emitted, fofaResponse, hasSize
 }
 
 func parseFieldOrder(fields string) []string {

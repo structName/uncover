@@ -46,8 +46,6 @@ type Provider struct {
 	GoogleBaseURL     string   `yaml:"google_base_url"`
 	Odin              []string `yaml:"odin"`
 	OdinBaseURL       string   `yaml:"odin_base_url"`
-	BinaryEdge        []string `yaml:"binaryedge"`
-	BinaryEdgeBaseURL string   `yaml:"binaryedge_base_url"`
 	Onyphe            []string `yaml:"onyphe"`
 	OnypheBaseURL     string   `yaml:"onyphe_base_url"`
 	Driftnet          []string `yaml:"driftnet"`
@@ -123,9 +121,6 @@ func (provider *Provider) GetKeys() Keys {
 	if len(provider.Odin) > 0 {
 		keys.OdinToken = provider.Odin[rand.Intn(len(provider.Odin))]
 	}
-	if len(provider.BinaryEdge) > 0 {
-		keys.BinaryEdgeToken = provider.BinaryEdge[rand.Intn(len(provider.BinaryEdge))]
-	}
 	if len(provider.Onyphe) > 0 {
 		keys.OnypheKey = provider.Onyphe[rand.Intn(len(provider.Onyphe))]
 	}
@@ -161,7 +156,6 @@ func (provider *Provider) baseURLMap() map[string]string {
 	addIfPresent("hunterhow", provider.HunterHowBaseURL)
 	addIfPresent("google", provider.GoogleBaseURL)
 	addIfPresent("odin", provider.OdinBaseURL)
-	addIfPresent("binaryedge", provider.BinaryEdgeBaseURL)
 	addIfPresent("onyphe", provider.OnypheBaseURL)
 	addIfPresent("driftnet", provider.DriftnetBaseURL)
 	addIfPresent("greynoise", provider.GreyNoiseBaseURL)
@@ -212,7 +206,6 @@ func (provider *Provider) LoadProviderKeysFromEnv() {
 	provider.Censys = appendIfAllExists(provider.Censys, "CENSYS_API_TOKEN", "CENSYS_ORGANIZATION_ID")
 	provider.Google = appendIfAllExists(provider.Google, "GOOGLE_API_KEY", "GOOGLE_API_CX")
 	provider.Odin = appendIfExists(provider.Odin, "ODIN_API_KEY")
-	provider.BinaryEdge = appendIfExists(provider.BinaryEdge, "BINARYEDGE_API_KEY")
 	provider.Onyphe = appendIfExists(provider.Onyphe, "ONYPHE_API_KEY")
 	provider.GreyNoise = appendIfExists(provider.GreyNoise, "GREYNOISE_API_KEY")
 
@@ -234,7 +227,6 @@ func (provider *Provider) LoadProviderKeysFromEnv() {
 	assignIfExists(&provider.HunterHowBaseURL, "HUNTERHOW_BASE_URL")
 	assignIfExists(&provider.GoogleBaseURL, "GOOGLE_BASE_URL")
 	assignIfExists(&provider.OdinBaseURL, "ODIN_BASE_URL")
-	assignIfExists(&provider.BinaryEdgeBaseURL, "BINARYEDGE_BASE_URL")
 	assignIfExists(&provider.OnypheBaseURL, "ONYPHE_BASE_URL")
 	assignIfExists(&provider.DriftnetBaseURL, "DRIFTNET_BASE_URL")
 	assignIfExists(&provider.GreyNoiseBaseURL, "GREYNOISE_BASE_URL")
@@ -255,7 +247,6 @@ func (provider *Provider) HasKeys() bool {
 		len(provider.Google) > 0,
 		len(provider.Publicwww) > 0,
 		len(provider.Odin) > 0,
-		len(provider.BinaryEdge) > 0,
 		len(provider.Onyphe) > 0,
 		len(provider.Driftnet) > 0,
 		len(provider.GreyNoise) > 0,

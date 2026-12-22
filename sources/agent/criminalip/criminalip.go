@@ -2,11 +2,11 @@ package criminalip
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-
-	"errors"
+	"strings"
 
 	"github.com/projectdiscovery/uncover/sources"
 )
@@ -27,11 +27,15 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 	if session.Keys.CriminalIPToken == "" {
 		return nil, errors.New("empty criminalip keys")
 	}
+	if query == nil || strings.TrimSpace(query.Query) == "" {
+		return nil, errors.New("empty criminalip query")
+	}
 	results := make(chan sources.Result)
 
 	go func() {
 		defer close(results)
 
+		trimmedQuery := strings.TrimSpace(query.Query)
 		numberOfResults := 0
 		currentPage := 0
 
@@ -39,18 +43,29 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 			if session.Context().Err() != nil {
 				break
 			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					break
+				}
+			}
 			criminalipRequest := &CriminalIPRequest{
-				Query:  query.Query,
+				Query:  trimmedQuery,
 				Offset: currentPage,
 			}
 
-			criminalipResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, criminalipRequest, results)
+			emitted, criminalipResponse := agent.query(session.ResolveURL(agent.Name(), URL), session, criminalipRequest, results, remaining)
 
 			if criminalipResponse == nil {
 				break
 			}
 
-			numberOfResults += len(criminalipResponse.Data.Result)
+			numberOfResults += emitted
+
+			if query.Limit <= 0 || numberOfResults >= query.Limit || numberOfResults >= criminalipResponse.Data.Count || len(criminalipResponse.Data.Result) == 0 {
+				break
+			}
 
 			nextOffset := currentPage + offsetStep
 
@@ -59,10 +74,6 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 			}
 
 			currentPage = nextOffset
-
-			if numberOfResults > query.Limit || criminalipResponse.Data.Count == 0 || len(criminalipResponse.Data.Result) == 0 {
-				break
-			}
 		}
 	}()
 
@@ -80,28 +91,41 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, criminalipReq
 	return session.Do(request, agent.Name())
 }
 
-func (agent *Agent) query(URL string, session *sources.Session, criminalipRequest *CriminalIPRequest, results chan sources.Result) *CriminalIPResponse {
-	// query certificates
+func (agent *Agent) query(URL string, session *sources.Session, criminalipRequest *CriminalIPRequest, results chan sources.Result, remaining int) (int, *CriminalIPResponse) {
 	resp, err := agent.queryURL(session, URL, criminalipRequest)
 	if resp != nil && resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
 	}
 
 	criminalipResponse := &CriminalIPResponse{}
 	if err := json.NewDecoder(resp.Body).Decode(criminalipResponse); err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, nil
 		}
-		return nil
+		return 0, nil
 	}
-	if criminalipResponse.Status == http.StatusOK && criminalipResponse.Data.Count > 0 {
-		for _, criminalipResult := range criminalipResponse.Data.Result {
+	if criminalipResponse.Status != http.StatusOK {
+		errMsg := strings.TrimSpace(criminalipResponse.Msg)
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("criminalip error status code %d", criminalipResponse.Status)
+		}
+		session.SendResult(results, sources.Result{Source: agent.Name(), Error: errors.New(errMsg)})
+		return 0, nil
+	}
+
+	emitted := 0
+	if criminalipResponse.Data.Count > 0 {
+		rows := criminalipResponse.Data.Result
+		if remaining > 0 && len(rows) > remaining {
+			rows = rows[:remaining]
+		}
+		for _, criminalipResult := range rows {
 			result := sources.Result{Source: agent.Name()}
 			result.IP = criminalipResult.IP
 			result.Port = criminalipResult.Port
@@ -109,12 +133,13 @@ func (agent *Agent) query(URL string, session *sources.Session, criminalipReques
 			raw, _ := json.Marshal(criminalipResult)
 			result.Raw = raw
 			if !session.SendResult(results, result) {
-				return nil
+				return emitted, nil
 			}
+			emitted++
 		}
 	}
 
-	return criminalipResponse
+	return emitted, criminalipResponse
 }
 
 type CriminalIPRequest struct {

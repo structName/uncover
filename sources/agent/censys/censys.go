@@ -48,37 +48,83 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 		defer close(results)
 
 		var numberOfResults int
+		var processedHits int
+		var skippedHits int
+		var reportedTotal *int
+		stopReason := ""
 		perPage := sources.ClampPageSize(query.Limit, MaxPerPage)
 		nextCursor := ""
 		for {
 			if session.Context().Err() != nil {
+				stopReason = sources.StopReasonCanceled
 				break
+			}
+			remaining := 0
+			if query.Limit > 0 {
+				remaining = query.Limit - numberOfResults
+				if remaining <= 0 {
+					stopReason = sources.StopReasonLimit
+					break
+				}
 			}
 			censysRequest := &CensysRequest{
 				Query:   query.Query,
 				PerPage: perPage,
 				Cursor:  nextCursor,
 			}
-			censysResponse := agent.query(session, s, censysRequest, results)
+			emitted, skipped, truncatedInPage, censysResponse := agent.query(session, s, censysRequest, results, remaining)
+			numberOfResults += emitted
+			skippedHits += skipped
 			if censysResponse == nil {
+				stopReason = sources.StopReasonError
 				break
 			}
-			hasNextCursor := false
-			if censysResponse.ResponseEnvelopeSearchQueryResponse.Result != nil && censysResponse.ResponseEnvelopeSearchQueryResponse.Result.NextPageToken != "" {
-				hasNextCursor = true
-			}
-			if censysResponse.ResponseEnvelopeSearchQueryResponse.Result == nil || len(censysResponse.ResponseEnvelopeSearchQueryResponse.Result.Hits) == 0 {
+			result := censysResponse.ResponseEnvelopeSearchQueryResponse.Result
+			if result == nil {
+				stopReason = sources.StopReasonEmptyPage
 				break
 			}
-
-			// Increment-then-check (with >=) avoids the prior off-by-one
-			// where the break used the pre-increment value, causing one
-			// extra page to be fetched after the limit had been reached.
-			numberOfResults += len(censysResponse.ResponseEnvelopeSearchQueryResponse.Result.Hits)
-			if !hasNextCursor || numberOfResults >= query.Limit {
+			if reportedTotal == nil {
+				total := int(result.TotalHits)
+				reportedTotal = &total
+			}
+			processedHits += len(result.Hits)
+			if truncatedInPage {
+				stopReason = sources.StopReasonLimit
 				break
 			}
-			nextCursor = censysResponse.ResponseEnvelopeSearchQueryResponse.Result.NextPageToken
+			if len(result.Hits) == 0 {
+				if reportedTotal != nil && *reportedTotal == 0 && skippedHits == 0 {
+					stopReason = sources.StopReasonExhausted
+				} else {
+					stopReason = sources.StopReasonEmptyPage
+				}
+				break
+			}
+			if result.NextPageToken == "" {
+				if skippedHits == 0 {
+					stopReason = sources.StopReasonExhausted
+				} else {
+					stopReason = sources.StopReasonEmptyPage
+				}
+				break
+			}
+			if query.Limit <= 0 || numberOfResults >= query.Limit || (numberOfResults == 0 && processedHits >= query.Limit) {
+				stopReason = sources.StopReasonLimit
+				break
+			}
+			nextCursor = result.NextPageToken
+		}
+		if session.Context().Err() == nil {
+			session.SendResult(results, sources.Result{
+				Source: agent.Name(),
+				Summary: &sources.QuerySummary{
+					ReportedTotal: reportedTotal,
+					RawFetched:    numberOfResults,
+					SkippedHits:   skippedHits,
+					StopReason:    stopReason,
+				},
+			})
 		}
 	}()
 
@@ -100,21 +146,27 @@ func (agent *Agent) queryURL(session *sources.Session, s *censyssdkgo.SDK, censy
 	})
 }
 
-func (agent *Agent) query(session *sources.Session, s *censyssdkgo.SDK, censysRequest *CensysRequest, results chan sources.Result) *operations.V3GlobaldataSearchQueryResponse {
-	// query certificates
+func (agent *Agent) query(session *sources.Session, s *censyssdkgo.SDK, censysRequest *CensysRequest, results chan sources.Result, remaining int) (int, int, bool, *operations.V3GlobaldataSearchQueryResponse) {
 	resp, err := agent.queryURL(session, s, censysRequest)
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
-			return nil
+			return 0, 0, false, nil
 		}
-		// httputil.DrainResponseBody(resp)
-		return nil
+		return 0, 0, false, nil
 	}
 
+	emitted := 0
+	skipped := 0
 	if result := resp.ResponseEnvelopeSearchQueryResponse.Result; result != nil {
 		for _, censysResult := range result.Hits {
-
+			if censysResult.WebpropertyV1 == nil {
+				skipped++
+				continue
+			}
 			for _, host := range censysResult.WebpropertyV1.Resource.Endpoints {
+				if remaining > 0 && emitted >= remaining {
+					return emitted, skipped, true, resp
+				}
 				r := sources.Result{Source: agent.Name()}
 				if host.IP != nil {
 					r.IP = *host.IP
@@ -148,14 +200,14 @@ func (agent *Agent) query(session *sources.Session, s *censyssdkgo.SDK, censysRe
 				raw, _ := json.Marshal(host)
 				r.Raw = raw
 				if !session.SendResult(results, r) {
-					return nil
+					return emitted, skipped, false, nil
 				}
+				emitted++
 			}
-
 		}
 	}
 
-	return resp
+	return emitted, skipped, false, resp
 }
 
 type CensysRequest struct {

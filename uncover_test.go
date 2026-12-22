@@ -248,3 +248,64 @@ func TestServiceCloseReleasesRateLimitersAcrossRepeatedRuns(t *testing.T) {
 	srv.Close()
 	waitUntilGoroutinesAtMost(t, baseline, 2*time.Second)
 }
+
+type failingAgent struct {
+	name string
+	err  error
+}
+
+func (a *failingAgent) Name() string { return a.name }
+
+func (a *failingAgent) Query(_ *sources.Session, _ *sources.Query) (chan sources.Result, error) {
+	return nil, a.err
+}
+
+func TestExecuteEmitsErrorResultOnAgentQueryErrorOrMissingKeys(t *testing.T) {
+	t.Run("agent query error emits error result", func(t *testing.T) {
+		sess, err := sources.NewSession(&sources.Keys{FofaKey: "k"}, 0, 1, 100, []string{"broken"}, time.Second, "")
+		require.NoError(t, err)
+		defer sess.Close()
+
+		svc := &Service{
+			Options:  &Options{Agents: []string{"broken"}, Queries: []string{"q"}, Limit: 10},
+			Agents:   []sources.Agent{&failingAgent{name: "broken", err: fmt.Errorf("agent init failed")}},
+			Session:  sess,
+			Provider: &sources.Provider{},
+			Keys:     sources.Keys{FofaKey: "k"},
+		}
+		ch, err := svc.Execute(context.Background())
+		require.NoError(t, err)
+		var got []sources.Result
+		for r := range ch {
+			got = append(got, r)
+		}
+		require.Len(t, got, 1)
+		require.Equal(t, "broken", got[0].Source)
+		require.ErrorContains(t, got[0].Error, "agent init failed")
+	})
+
+	t.Run("missing agent key emits error result", func(t *testing.T) {
+		svc, err := NewWithKeys(&Options{
+			Agents:        []string{"fofa", "shodan-idb"},
+			Queries:       []string{"1.1.1.1"},
+			Limit:         10,
+			MaxRetry:      0,
+			Timeout:       1,
+			RateLimit:     100,
+			RateLimitUnit: time.Second,
+		}, &sources.Keys{})
+		require.NoError(t, err)
+		defer svc.Close()
+
+		svc.Agents = []sources.Agent{&failingAgent{name: "fofa", err: fmt.Errorf("should not reach")}}
+		ch, err := svc.Execute(context.Background())
+		require.NoError(t, err)
+		var got []sources.Result
+		for r := range ch {
+			got = append(got, r)
+		}
+		require.Len(t, got, 1)
+		require.Equal(t, "fofa", got[0].Source)
+		require.ErrorContains(t, got[0].Error, "keys not found")
+	})
+}
