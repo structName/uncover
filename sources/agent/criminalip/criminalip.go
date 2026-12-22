@@ -1,6 +1,7 @@
 package criminalip
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,20 +104,37 @@ func (agent *Agent) query(URL string, session *sources.Session, criminalipReques
 		return 0, nil
 	}
 
-	criminalipResponse := &CriminalIPResponse{}
-	if err := json.NewDecoder(resp.Body).Decode(criminalipResponse); err != nil {
+	var env struct {
+		Status int             `json:"status"`
+		Msg    string          `json:"message"`
+		Data   json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
 			return 0, nil
 		}
 		return 0, nil
 	}
-	if criminalipResponse.Status != http.StatusOK {
-		errMsg := strings.TrimSpace(criminalipResponse.Msg)
+	if env.Status != http.StatusOK {
+		errMsg := strings.TrimSpace(env.Msg)
 		if errMsg == "" {
-			errMsg = fmt.Sprintf("criminalip error status code %d", criminalipResponse.Status)
+			errMsg = fmt.Sprintf("criminalip error status code %d", env.Status)
 		}
 		session.SendResult(results, sources.Result{Source: agent.Name(), Error: errors.New(errMsg)})
 		return 0, nil
+	}
+	criminalipResponse := &CriminalIPResponse{
+		Status: env.Status,
+		Msg:    env.Msg,
+	}
+	dataRaw := bytes.TrimSpace(env.Data)
+	if len(dataRaw) > 0 && !bytes.Equal(dataRaw, []byte("null")) {
+		if err := json.Unmarshal(dataRaw, &criminalipResponse.Data); err != nil {
+			if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
+				return 0, nil
+			}
+			return 0, nil
+		}
 	}
 
 	emitted := 0

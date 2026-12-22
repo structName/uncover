@@ -151,23 +151,41 @@ func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *
 		return 0, nil, false
 	}
 
-	zoomeyeResponse := &ZoomEyeResponse{}
-	if err := json.Unmarshal(bodyBytes, zoomeyeResponse); err != nil {
+	var env struct {
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+		Error   json.RawMessage `json:"error"`
+		Total   *int            `json:"total"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(bodyBytes, &env); err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
 			return 0, nil, false
 		}
 		return 0, nil, false
 	}
+	zoomeyeResponse := &ZoomEyeResponse{
+		Code:    env.Code,
+		Message: env.Message,
+		Error:   env.Error,
+	}
 	if envErr := zoomeyeEnvelopeError(zoomeyeResponse); envErr != nil {
 		session.SendResult(results, sources.Result{Source: agent.Name(), Error: envErr})
 		return 0, nil, false
 	}
-
-	var totalProbe struct {
-		Total *int `json:"total"`
+	hasTotal := env.Total != nil
+	if hasTotal {
+		zoomeyeResponse.Total = *env.Total
 	}
-	_ = json.Unmarshal(bodyBytes, &totalProbe)
-	hasTotal := totalProbe.Total != nil
+	dataRaw := bytes.TrimSpace(env.Data)
+	if len(dataRaw) > 0 && !bytes.Equal(dataRaw, []byte("null")) {
+		if err := json.Unmarshal(dataRaw, &zoomeyeResponse.Results); err != nil {
+			if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
+				return 0, nil, false
+			}
+			return 0, nil, false
+		}
+	}
 
 	rows := zoomeyeResponse.Results
 	if remaining > 0 && len(rows) > remaining {

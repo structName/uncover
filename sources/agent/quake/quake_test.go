@@ -120,8 +120,9 @@ func TestQuakeQueryAPIErrorCodesAndSummary(t *testing.T) {
 	t.Parallel()
 
 	for name, body := range map[string]string{
-		"string_code":  `{"code":"q3007","message":"insufficient credits","data":[]}`,
-		"numeric_code": `{"code":3005,"message":"rate limited","data":[]}`,
+		"string_code":             `{"code":"q3007","message":"insufficient credits","data":[]}`,
+		"string_code_object_data": `{"code":"q3007","message":"insufficient credits","data":{},"meta":{}}`,
+		"numeric_code":            `{"code":3005,"message":"rate limited","data":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,8 +150,8 @@ func TestQuakeQueryAPIErrorCodesAndSummary(t *testing.T) {
 					errs = append(errs, r.Error)
 				}
 			}
-			if len(errs) != 1 {
-				t.Fatalf("expected 1 error for %s, got %v", name, errs)
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "quake error") {
+				t.Fatalf("expected 1 quake api error for %s, got %v", name, errs)
 			}
 		})
 	}

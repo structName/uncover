@@ -403,3 +403,18 @@ func TestSessionDefaultClientStripsCrossOriginRedirectHeadersAndRejectsBody(t *t
 	_, err = session.Do(reqPost, "quake")
 	require.Error(t, err)
 }
+
+func TestNewSessionBindsHardenedHTTPClient2(t *testing.T) {
+	session, err := NewSession(&Keys{}, 0, 7, 10, []string{"fofa"}, time.Second, "")
+	require.NoError(t, err)
+	defer session.Close()
+
+	require.NotNil(t, session.Client.HTTPClient2)
+	require.Equal(t, 7*time.Second, session.Client.HTTPClient2.Timeout)
+	require.NotNil(t, session.Client.HTTPClient2.CheckRedirect)
+	tr2, ok := session.Client.HTTPClient2.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, tr2.TLSClientConfig)
+	require.Equal(t, uint16(tls.VersionTLS12), tr2.TLSClientConfig.MinVersion)
+	require.False(t, tr2.TLSClientConfig.InsecureSkipVerify)
+}

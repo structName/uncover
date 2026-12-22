@@ -1,6 +1,7 @@
 package hunter
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -147,7 +148,6 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 		return 0, nil, false
 	}
 
-	hunterResponse := &Response{}
 	respBodyBytes, readErr := io.ReadAll(resp.Body)
 	defer func() {
 		if bodyCloseErr := resp.Body.Close(); bodyCloseErr != nil {
@@ -160,7 +160,13 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 		}
 		return 0, nil, false
 	}
-	if err := json.Unmarshal(respBodyBytes, hunterResponse); err != nil {
+	var env struct {
+		Code    json.RawMessage `json:"code"`
+		Msg     string          `json:"msg"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(respBodyBytes, &env); err != nil {
 		result := sources.Result{Source: agent.Name(), Error: err}
 		result.Raw = respBodyBytes
 		if !session.SendResult(results, result) {
@@ -168,26 +174,38 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 		}
 		return 0, nil, false
 	}
-	if hunterResponse.Code != http.StatusOK {
-		msg := strings.TrimSpace(hunterResponse.Msg)
-		if msg == "" {
-			msg = strings.TrimSpace(hunterResponse.Message)
-		}
+	code, codeErr := hunterCodeError(env.Code, env.Msg, env.Message)
+	if codeErr != nil {
 		session.SendResult(results, sources.Result{
 			Source: agent.Name(),
 			Raw:    respBodyBytes,
-			Error:  fmt.Errorf("hunter error (code %d): %s", hunterResponse.Code, msg),
+			Error:  codeErr,
 		})
 		return 0, nil, false
 	}
 
-	var totalProbe struct {
-		Data *struct {
-			Total *int `json:"total"`
-		} `json:"data"`
+	hunterResponse := &Response{
+		Code:    code,
+		Msg:     env.Msg,
+		Message: env.Message,
 	}
-	_ = json.Unmarshal(respBodyBytes, &totalProbe)
-	hasTotal := totalProbe.Data != nil && totalProbe.Data.Total != nil
+	hasTotal := false
+	dataRaw := bytes.TrimSpace(env.Data)
+	if len(dataRaw) > 0 && !bytes.Equal(dataRaw, []byte("null")) {
+		if err := json.Unmarshal(dataRaw, &hunterResponse.Data); err != nil {
+			result := sources.Result{Source: agent.Name(), Error: err}
+			result.Raw = respBodyBytes
+			if !session.SendResult(results, result) {
+				return 0, nil, false
+			}
+			return 0, nil, false
+		}
+		var totalProbe struct {
+			Total *int `json:"total"`
+		}
+		_ = json.Unmarshal(dataRaw, &totalProbe)
+		hasTotal = totalProbe.Total != nil
+	}
 
 	emitted := 0
 	if hunterResponse.Data.Total > 0 {
@@ -251,4 +269,31 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, hunterRequest
 	}
 	request.Header.Set("Accept", "application/json")
 	return session.Do(request, agent.Name())
+}
+
+func hunterCodeError(raw json.RawMessage, msg, message string) (int, error) {
+	errText := strings.TrimSpace(msg)
+	if errText == "" {
+		errText = strings.TrimSpace(message)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, fmt.Errorf("hunter error (code 0): %s", errText)
+	}
+	var num int
+	if err := json.Unmarshal(trimmed, &num); err == nil {
+		if num == http.StatusOK {
+			return num, nil
+		}
+		return num, fmt.Errorf("hunter error (code %d): %s", num, errText)
+	}
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err == nil {
+		s := strings.TrimSpace(str)
+		if s == "200" {
+			return http.StatusOK, nil
+		}
+		return 0, fmt.Errorf("hunter error (code %s): %s", s, errText)
+	}
+	return 0, fmt.Errorf("hunter error (code %s): %s", string(trimmed), errText)
 }

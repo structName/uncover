@@ -75,8 +75,9 @@ func TestZoomEyeQueryAPIErrorAndLimitTrim(t *testing.T) {
 	t.Parallel()
 
 	for name, body := range map[string]string{
-		"non_60000_code": `{"code":60001,"message":"quota exceeded","data":[]}`,
-		"error_field":    `{"error":"invalid api key"}`,
+		"non_60000_code":        `{"code":60001,"message":"quota exceeded","data":[]}`,
+		"non_60000_object_data": `{"code":60001,"message":"quota exceeded","data":{}}`,
+		"error_field":           `{"error":"invalid api key"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -104,8 +105,8 @@ func TestZoomEyeQueryAPIErrorAndLimitTrim(t *testing.T) {
 					errs = append(errs, r.Error)
 				}
 			}
-			if len(errs) != 1 {
-				t.Fatalf("expected 1 error for %s, got %v", name, errs)
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "zoomeye error") {
+				t.Fatalf("expected 1 zoomeye api error for %s, got %v", name, errs)
 			}
 		})
 	}

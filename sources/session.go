@@ -153,6 +153,9 @@ func NewSession(keys *Keys, retryMax, timeout, rateLimit int, engines []string, 
 	options := retryablehttp.Options{RetryMax: retryMax}
 	options.RetryWaitMax = time.Duration(timeout) * time.Second
 	client := retryablehttp.NewWithHTTPClient(httpclient, options)
+	if client != nil {
+		client.HTTPClient2 = buildHTTP2FallbackClient(httpclient)
+	}
 
 	session := &Session{
 		Client:   client,

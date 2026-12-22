@@ -156,7 +156,6 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 		return 0, nil
 	}
 
-	quakeResponse := &Response{}
 	respdata, err := io.ReadAll(resp.Body)
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: fmt.Errorf("failed to read quake response: %w", err)}) {
@@ -164,16 +163,46 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 		}
 		return 0, nil
 	}
-	if err := json.NewDecoder(bytes.NewReader(respdata)).Decode(quakeResponse); err != nil {
+	var env struct {
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+		Meta    json.RawMessage `json:"meta"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(respdata)).Decode(&env); err != nil {
 		errx := errorutil.NewWithErr(err).Msgf("failed to decode quake response: %v", err)
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: errx}) {
 			return 0, nil
 		}
 		return 0, nil
 	}
-	if codeErr := quakeCodeError(quakeResponse.Code, quakeResponse.Message); codeErr != nil {
+	if codeErr := quakeCodeError(env.Code, env.Message); codeErr != nil {
 		session.SendResult(results, sources.Result{Source: agent.Name(), Error: codeErr})
 		return 0, nil
+	}
+	quakeResponse := &Response{
+		Code:    env.Code,
+		Message: env.Message,
+	}
+	metaRaw := bytes.TrimSpace(env.Meta)
+	if len(metaRaw) > 0 && !bytes.Equal(metaRaw, []byte("null")) {
+		if err := json.Unmarshal(metaRaw, &quakeResponse.Meta); err != nil {
+			errx := errorutil.NewWithErr(err).Msgf("failed to decode quake response: %v", err)
+			if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: errx}) {
+				return 0, nil
+			}
+			return 0, nil
+		}
+	}
+	dataRaw := bytes.TrimSpace(env.Data)
+	if len(dataRaw) > 0 && !bytes.Equal(dataRaw, []byte("null")) {
+		if err := json.Unmarshal(dataRaw, &quakeResponse.Data); err != nil {
+			errx := errorutil.NewWithErr(err).Msgf("failed to decode quake response: %v", err)
+			if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: errx}) {
+				return 0, nil
+			}
+			return 0, nil
+		}
 	}
 
 	rows := quakeResponse.Data

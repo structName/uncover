@@ -14,10 +14,10 @@ import (
 func TestCriminalIPStatusErrorAndLimitTrim(t *testing.T) {
 	t.Parallel()
 
-	t.Run("non-200 status emits error", func(t *testing.T) {
+	t.Run("non-200 status emits error before data decode", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":401,"message":"invalid api key","data":{"count":0,"result":[]}}`))
+			_, _ = w.Write([]byte(`{"status":401,"message":"invalid api key","data":[]}`))
 		}))
 		defer server.Close()
 

@@ -227,3 +227,49 @@ func TestQueryLimitCountsEmittedEndpointsAndEmitsSummary(t *testing.T) {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 }
+
+func TestQueryCountsEmptyEndpointHitAsSkipped(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"hits":[{"webproperty_v1":{"resource":{"endpoints":[{"ip":"1.1.1.1","port":443},{"ip":"1.1.1.2","port":443}]}}},{"webproperty_v1":{"resource":{"endpoints":[]}}}],"next_page_token":"","total_hits":2}}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{
+			CensysToken: "test-token",
+			CensysOrgId: "test-org",
+			BaseURLs:    map[string]string{"censys": server.URL},
+		},
+		0, 10, 0, []string{"censys"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: "web", Limit: 10})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	var count int
+	var summary *sources.QuerySummary
+	for res := range ch {
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+		if res.Summary != nil {
+			summary = res.Summary
+			continue
+		}
+		count++
+	}
+	if count != 2 {
+		t.Fatalf("count=%d, want 2", count)
+	}
+	if summary == nil || summary.SkippedHits != 1 || summary.StopReason == sources.StopReasonExhausted {
+		t.Fatalf("expected SkippedHits=1 and non-exhausted summary, got %+v", summary)
+	}
+}

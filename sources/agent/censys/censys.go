@@ -159,7 +159,7 @@ func (agent *Agent) query(session *sources.Session, s *censyssdkgo.SDK, censysRe
 	skipped := 0
 	if result := resp.ResponseEnvelopeSearchQueryResponse.Result; result != nil {
 		for _, censysResult := range result.Hits {
-			if censysResult.WebpropertyV1 == nil {
+			if censysResult.WebpropertyV1 == nil || len(censysResult.WebpropertyV1.Resource.Endpoints) == 0 {
 				skipped++
 				continue
 			}

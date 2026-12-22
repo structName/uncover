@@ -117,8 +117,9 @@ func TestHunterQueryAPIError(t *testing.T) {
 	t.Parallel()
 
 	for name, body := range map[string]string{
-		"msg":     `{"code":401,"msg":"invalid token","data":null}`,
-		"message": `{"code":429,"message":"quota exhausted","data":null}`,
+		"msg":             `{"code":401,"msg":"invalid token","data":null}`,
+		"message":         `{"code":429,"message":"quota exhausted","data":null}`,
+		"mismatched_data": `{"code":401,"message":"invalid token","data":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,8 +146,8 @@ func TestHunterQueryAPIError(t *testing.T) {
 					errs = append(errs, r.Error)
 				}
 			}
-			if len(errs) != 1 {
-				t.Fatalf("expected 1 error, got %v", errs)
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "hunter error") {
+				t.Fatalf("expected 1 hunter api error, got %v", errs)
 			}
 		})
 	}
