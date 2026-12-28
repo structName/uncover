@@ -156,6 +156,13 @@ func TestZoomEyeQueryAPIErrorAndLimitTrim(t *testing.T) {
 func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
 	t.Parallel()
 
+	for _, f := range strings.Split(DefaultFields, ",") {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "url" || trimmed == "protocol" {
+			t.Fatalf("DefaultFields must exclude %q: %s", trimmed, DefaultFields)
+		}
+	}
+
 	var capturedFields string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -175,22 +182,20 @@ func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
 					"port": 443,
 					"domain": "example.com",
 					"hostname": "portal.example.com",
-					"url": "https://portal.example.com",
 					"os": "Linux",
-					"title": ["Portal Home"],
-					"app": "nginx",
+					"title": ["Portal Home", "Fallback Title"],
+					"product": "nginx",
+					"version": "1.24.0",
 					"service": "http",
 					"banner": "HTTP/1.1 200 OK",
-					"country": "United States",
-					"subdivisions": "California",
-					"city": "San Francisco",
-					"asn": 13335,
-					"isp": "Cloudflare, Inc.",
-					"http.status_code": 200,
-					"http.header.server": "nginx/1.24",
-					"ssl.cert.serial": "0a1b2c3d",
-					"ssl.cert.subject.cn": "*.example.com",
-					"update_time": "2026-01-15T12:30:45Z"
+					"country.name": "China",
+					"province.name": "Guangdong",
+					"city.name": "Shenzhen",
+					"asn": 4837,
+					"isp.name": "China Unicom",
+					"organization.name": "China Unicom Guangdong",
+					"header.server.name": "nginx/1.24",
+					"update_time": "2024-07-03T14:34:10"
 				},
 				{
 					"ip": "203.0.113.6",
@@ -199,9 +204,13 @@ func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
 					"title": "Legacy Console",
 					"app": "Tomcat",
 					"service": "https",
+					"country": "China",
 					"province": "Beijing",
+					"city": "Beijing",
 					"asn": "AS4134",
+					"isp": "ChinaNet ISP",
 					"org": "ChinaNet",
+					"http.header.server": "Apache-Coyote/1.1",
 					"status_code": 302,
 					"ssl": {
 						"cert": {
@@ -248,7 +257,7 @@ func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
 	}
 
 	first := items[0]
-	if first.IP != "203.0.113.5" || first.Port != 443 || first.Host != "portal.example.com" || first.Url != "https://portal.example.com" {
+	if first.IP != "203.0.113.5" || first.Port != 443 || first.Host != "portal.example.com" || first.Url != "" {
 		t.Fatalf("unexpected first item: %+v", first)
 	}
 	if _, hasProto := first.Extras["protocol"]; hasProto {
@@ -256,21 +265,18 @@ func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
 	}
 	wantFirst := map[string]string{
 		"title":              "Portal Home",
-		"app":                "nginx",
+		"product":            "nginx",
 		"service":            "http",
 		"banner":             "HTTP/1.1 200 OK",
 		"os":                 "Linux",
-		"http.header.server": "nginx/1.24",
-		"country":            "United States",
-		"province":           "California",
-		"city":               "San Francisco",
-		"asn":                "AS13335",
-		"isp":                "Cloudflare, Inc.",
-		"org":                "Cloudflare, Inc.",
-		"status_code":        "200",
-		"cert.sn":            "0a1b2c3d",
-		"cert.subject.cn":    "*.example.com",
-		"timestamp":          "2026-01-15T12:30:45Z",
+		"header.server.name": "nginx/1.24",
+		"country":            "China",
+		"province":           "Guangdong",
+		"city":               "Shenzhen",
+		"asn":                "AS4837",
+		"isp":                "China Unicom",
+		"org":                "China Unicom Guangdong",
+		"timestamp":          "2024-07-03T14:34:10",
 	}
 	for k, want := range wantFirst {
 		if first.Extras[k] != want {
@@ -279,20 +285,28 @@ func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
 	}
 
 	second := items[1]
+	if second.Url != "" {
+		t.Fatalf("expected empty Url for second item, got %q", second.Url)
+	}
 	if _, hasProto := second.Extras["protocol"]; hasProto {
 		t.Fatalf("zoomeye must never emit protocol extra: %+v", second.Extras)
 	}
 	wantSecond := map[string]string{
-		"title":           "Legacy Console",
-		"app":             "Tomcat",
-		"service":         "https",
-		"province":        "Beijing",
-		"asn":             "AS4134",
-		"org":             "ChinaNet",
-		"status_code":     "302",
-		"cert.sn":         "ff00ee",
-		"cert.subject.cn": "legacy.example.com",
-		"timestamp":       "2026-01-16T08:00:00Z",
+		"title":              "Legacy Console",
+		"product":            "Tomcat",
+		"app":                "Tomcat",
+		"service":            "https",
+		"country":            "China",
+		"province":           "Beijing",
+		"city":               "Beijing",
+		"asn":                "AS4134",
+		"isp":                "ChinaNet ISP",
+		"org":                "ChinaNet",
+		"header.server.name": "Apache-Coyote/1.1",
+		"status_code":        "302",
+		"cert.sn":            "ff00ee",
+		"cert.subject.cn":    "legacy.example.com",
+		"timestamp":          "2026-01-16T08:00:00Z",
 	}
 	for k, want := range wantSecond {
 		if second.Extras[k] != want {

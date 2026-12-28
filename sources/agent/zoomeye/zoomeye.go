@@ -14,7 +14,7 @@ import (
 	"github.com/projectdiscovery/uncover/sources"
 )
 
-const DefaultFields = "ip,port,domain,hostname,url,os,title,app,service,banner,country,province,city,subdivisions,asn,isp,http.status_code,http.header.server,ssl.cert.serial,ssl.cert.subject.cn,update_time"
+const DefaultFields = "ip,port,domain,hostname,os,title,product,version,service,banner,country.name,province.name,city.name,asn,isp.name,organization.name,header.server.name,update_time"
 
 var (
 	URL = "https://api.zoomeye.ai/v2/search"
@@ -217,6 +217,9 @@ func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *
 		if zr.Title != "" {
 			extras["title"] = zr.Title
 		}
+		if zr.Product != "" {
+			extras["product"] = zr.Product
+		}
 		if zr.App != "" {
 			extras["app"] = zr.App
 		}
@@ -230,7 +233,7 @@ func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *
 			extras["os"] = zr.OS
 		}
 		if zr.HTTPServer != "" {
-			extras["http.header.server"] = zr.HTTPServer
+			extras["header.server.name"] = zr.HTTPServer
 		}
 		if zr.Country != "" {
 			extras["country"] = zr.Country

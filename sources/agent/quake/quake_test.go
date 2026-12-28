@@ -301,7 +301,7 @@ func TestQuakeDefaultIncludeAndExtendedFields(t *testing.T) {
 		"location.country_cn":      "中国",
 		"location.province_cn":     "浙江",
 		"location.city_cn":         "杭州",
-		"components.product_name":  "Nginx, OpenSSL",
+		"components.product_name":  "Nginx",
 		"cert.sn":                  "0a1b2c",
 		"cert.subject.cn":          "*.quake.test",
 		"cert.subject.o":           "Quake Corp",

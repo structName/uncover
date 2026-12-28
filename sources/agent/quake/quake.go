@@ -266,8 +266,10 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 				extras["location.city_cn"] = qr.Location.CityCN
 			}
 		}
-		if names := joinQuakeComponents(qr.Components); names != "" {
-			extras["components.product_name"] = names
+		if len(qr.Components) > 0 {
+			if name := strings.TrimSpace(qr.Components[0].ProductName); name != "" {
+				extras["components.product_name"] = name
+			}
 		}
 		if len(extras) > 0 {
 			result.Extras = extras
@@ -335,27 +337,6 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, quakeRequest 
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-QuakeToken", session.Keys.QuakeToken)
 	return session.Do(request, agent.Name())
-}
-
-func joinQuakeComponents(comps []quakeComponent) string {
-	if len(comps) == 0 {
-		return ""
-	}
-	seen := make(map[string]struct{}, len(comps))
-	names := make([]string, 0, len(comps))
-	for _, c := range comps {
-		name := strings.TrimSpace(c.ProductName)
-		if name == "" {
-			continue
-		}
-		norm := strings.ToLower(name)
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
-		names = append(names, name)
-	}
-	return strings.Join(names, ", ")
 }
 
 func formatQuakeASN(raw json.RawMessage) string {

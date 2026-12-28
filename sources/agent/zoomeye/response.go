@@ -22,7 +22,8 @@ type ZoomEyeResult struct {
 	Domain        string `json:"domain"`
 	URL           string `json:"url"`
 	Title         string `json:"title"`
-	App           string `json:"app"`
+	Product       string `json:"product,omitempty"`
+	App           string `json:"app,omitempty"`
 	Service       string `json:"service"`
 	Banner        string `json:"banner"`
 	OS            string `json:"os"`
@@ -35,7 +36,7 @@ type ZoomEyeResult struct {
 	ISP           string `json:"isp,omitempty"`
 	Org           string `json:"org,omitempty"`
 	StatusCode    int    `json:"http.status_code,omitempty"`
-	HTTPServer    string `json:"http.header.server,omitempty"`
+	HTTPServer    string `json:"header.server.name,omitempty"`
 	CertSerial    string `json:"ssl.cert.serial,omitempty"`
 	CertSubjectCN string `json:"ssl.cert.subject.cn,omitempty"`
 	UpdateTime    string `json:"update_time,omitempty"`
@@ -48,6 +49,41 @@ func (z *ZoomEyeResult) UnmarshalJSON(data []byte) error {
 	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
+	app := joinFlexibleStrings(raw["app"])
+	product := joinFlexibleStrings(raw["product"])
+	if product == "" {
+		product = app
+	}
+	country := firstStringFromMap(raw, "country.name")
+	if country == "" {
+		country = firstStringOrNestedName(raw, "country")
+	}
+	province := firstStringFromMap(raw, "province.name")
+	if province == "" {
+		province = firstStringOrNestedName(raw, "province")
+	}
+	subdivisions := firstStringOrNestedName(raw, "subdivisions")
+	if province == "" {
+		province = subdivisions
+	}
+	city := firstStringFromMap(raw, "city.name")
+	if city == "" {
+		city = firstStringOrNestedName(raw, "city")
+	}
+	isp := firstStringFromMap(raw, "isp.name")
+	if isp == "" {
+		isp = firstStringOrNestedName(raw, "isp")
+	}
+	org := firstStringFromMap(raw, "organization.name", "org", "organization")
+	if org == "" {
+		org = firstStringOrNestedName(raw, "organization")
+	}
+	httpServer := firstStringFromMap(raw, "header.server.name", "http.header.server")
+	if httpServer == "" {
+		if hdr, ok := raw["header"].(map[string]any); ok {
+			httpServer = firstStringOrNestedName(hdr, "server")
+		}
+	}
 	*z = ZoomEyeResult{
 		IP:            firstStringFromMap(raw, "ip"),
 		Port:          firstIntFromMap(raw, "port"),
@@ -55,20 +91,21 @@ func (z *ZoomEyeResult) UnmarshalJSON(data []byte) error {
 		Domain:        firstStringFromMap(raw, "domain"),
 		URL:           firstStringFromMap(raw, "url"),
 		Title:         firstStringFromMap(raw, "title"),
-		App:           joinFlexibleStrings(raw["app"]),
+		Product:       product,
+		App:           app,
 		Service:       firstStringFromMap(raw, "service"),
 		Banner:        preserveStringValue(raw["banner"]),
 		OS:            firstStringFromMap(raw, "os"),
-		Country:       firstStringOrNestedName(raw, "country"),
-		Province:      firstStringOrNestedName(raw, "province"),
-		Subdivisions:  firstStringOrNestedName(raw, "subdivisions"),
-		City:          firstStringOrNestedName(raw, "city"),
+		Country:       country,
+		Province:      province,
+		Subdivisions:  subdivisions,
+		City:          city,
 		Version:       firstStringFromMap(raw, "version"),
 		ASN:           formatZoomEyeASN(raw["asn"]),
-		ISP:           firstStringFromMap(raw, "isp"),
-		Org:           firstStringFromMap(raw, "org", "organization"),
+		ISP:           isp,
+		Org:           org,
 		StatusCode:    firstIntFromMap(raw, "http.status_code", "status_code"),
-		HTTPServer:    firstStringFromMap(raw, "http.header.server"),
+		HTTPServer:    httpServer,
 		CertSerial:    firstScalarStringFromMap(raw, "ssl.cert.serial", "cert.sn"),
 		CertSubjectCN: firstStringFromMap(raw, "ssl.cert.subject.cn", "cert.subject.cn"),
 		UpdateTime:    firstStringFromMap(raw, "update_time", "timestamp"),
