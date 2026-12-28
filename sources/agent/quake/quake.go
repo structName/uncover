@@ -29,6 +29,7 @@ var (
 	EndTime     = ""
 	Include     = []string{
 		"ip", "port", "hostname",
+		"asn", "org", "transport",
 		"service.name",
 		"service.banner",
 		"service.http.title",
@@ -147,7 +148,7 @@ func resolveInclude(requestInclude []string) []string {
 func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Request, results chan sources.Result, remaining int) (int, *Response) {
 	resp, err := agent.queryURL(session, URL, quakeRequest)
 	if resp != nil && resp.Body != nil {
-		defer func() { _ = resp.Body.Close() }()
+		defer func() { _ = sources.DrainAndClose(resp.Body) }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
@@ -156,7 +157,7 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 		return 0, nil
 	}
 
-	respdata, err := io.ReadAll(resp.Body)
+	respdata, err := io.ReadAll(io.LimitReader(resp.Body, sources.MaxResponseBodyBytes))
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: fmt.Errorf("failed to read quake response: %w", err)}) {
 			return 0, nil
@@ -218,6 +219,15 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 		result.Host = qr.Hostname
 
 		extras := map[string]string{}
+		if asn := formatQuakeASN(qr.ASN); asn != "" {
+			extras["asn"] = asn
+		}
+		if org := strings.TrimSpace(qr.Org); org != "" {
+			extras["org"] = org
+		}
+		if transport := strings.TrimSpace(qr.Transport); transport != "" {
+			extras["transport"] = transport
+		}
 		if qr.Service != nil {
 			if qr.Service.Name != "" {
 				extras["service.name"] = qr.Service.Name
@@ -233,6 +243,17 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 					extras["service.http.status_code"] = strconv.Itoa(qr.Service.HTTP.StatusCode)
 				}
 			}
+			if sn, cn, org := extractQuakeCertFields(qr.Service); sn != "" || cn != "" || org != "" {
+				if sn != "" {
+					extras["cert.sn"] = sn
+				}
+				if cn != "" {
+					extras["cert.subject.cn"] = cn
+				}
+				if org != "" {
+					extras["cert.subject.o"] = org
+				}
+			}
 		}
 		if qr.Location != nil {
 			if qr.Location.CountryCN != "" {
@@ -245,10 +266,8 @@ func (agent *Agent) query(URL string, session *sources.Session, quakeRequest *Re
 				extras["location.city_cn"] = qr.Location.CityCN
 			}
 		}
-		if len(qr.Components) > 0 {
-			if name := strings.TrimSpace(qr.Components[0].ProductName); name != "" {
-				extras["components.product_name"] = name
-			}
+		if names := joinQuakeComponents(qr.Components); names != "" {
+			extras["components.product_name"] = names
 		}
 		if len(extras) > 0 {
 			result.Extras = extras
@@ -316,4 +335,124 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, quakeRequest 
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-QuakeToken", session.Keys.QuakeToken)
 	return session.Do(request, agent.Name())
+}
+
+func joinQuakeComponents(comps []quakeComponent) string {
+	if len(comps) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(comps))
+	names := make([]string, 0, len(comps))
+	for _, c := range comps {
+		name := strings.TrimSpace(c.ProductName)
+		if name == "" {
+			continue
+		}
+		norm := strings.ToLower(name)
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
+}
+
+func formatQuakeASN(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var num int64
+	if err := json.Unmarshal(trimmed, &num); err == nil {
+		if num <= 0 {
+			return ""
+		}
+		return "AS" + strconv.FormatInt(num, 10)
+	}
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err == nil {
+		s := strings.TrimSpace(str)
+		if s == "" {
+			return ""
+		}
+		upper := strings.ToUpper(s)
+		if strings.HasPrefix(upper, "AS") {
+			rest := strings.TrimSpace(upper[2:])
+			if rest == "" || rest == "0" {
+				return ""
+			}
+			return "AS" + rest
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if n <= 0 {
+				return ""
+			}
+			return "AS" + strconv.FormatInt(n, 10)
+		}
+		return s
+	}
+	return ""
+}
+
+func extractQuakeCertFields(svc *quakeService) (string, string, string) {
+	if svc == nil {
+		return "", "", ""
+	}
+	var cert *quakeTLSCertificate
+	if svc.TLS != nil {
+		switch {
+		case svc.TLS.HandshakeLog != nil && svc.TLS.HandshakeLog.ServerCertificates != nil && svc.TLS.HandshakeLog.ServerCertificates.Certificate != nil:
+			cert = svc.TLS.HandshakeLog.ServerCertificates.Certificate
+		case svc.TLS.Certificate != nil:
+			cert = svc.TLS.Certificate
+		case svc.TLS.Cert != nil:
+			cert = svc.TLS.Cert
+		}
+	}
+	if cert == nil {
+		cert = svc.Cert
+	}
+	if cert == nil || cert.Parsed == nil {
+		return "", "", ""
+	}
+	sn := strings.TrimSpace(cert.Parsed.SerialNumberHex)
+	if sn == "" {
+		sn = decodeRawScalarString(cert.Parsed.SerialNumber)
+	}
+	var cn, org string
+	if cert.Parsed.Subject != nil {
+		cn = firstNonEmptyQuakeStrings(cert.Parsed.Subject.CommonName, cert.Parsed.Subject.CN)
+		org = firstNonEmptyQuakeStrings(cert.Parsed.Subject.Organization, cert.Parsed.Subject.O)
+	}
+	return sn, cn, org
+}
+
+func decodeRawScalarString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var num json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err == nil {
+		return strings.TrimSpace(num.String())
+	}
+	return ""
+}
+
+func firstNonEmptyQuakeStrings(groups ...flexibleStrings) string {
+	for _, g := range groups {
+		for _, item := range g {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }

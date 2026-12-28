@@ -173,10 +173,10 @@ func TestQuerySkipsNonWebpropertyHitsAndCountsSkipped(t *testing.T) {
 		}
 		items = append(items, res)
 	}
-	if len(items) != 1 || items[0].IP != "1.1.1.1" {
+	if len(items) != 2 || items[0].IP != "9.9.9.9" || items[1].IP != "1.1.1.1" {
 		t.Fatalf("unexpected items: %+v", items)
 	}
-	if summary == nil || summary.SkippedHits != 2 || summary.RawFetched != 1 {
+	if summary == nil || summary.SkippedHits != 1 || summary.RawFetched != 2 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 }
@@ -271,5 +271,218 @@ func TestQueryCountsEmptyEndpointHitAsSkipped(t *testing.T) {
 	}
 	if summary == nil || summary.SkippedHits != 1 || summary.StopReason == sources.StopReasonExhausted {
 		t.Fatalf("expected SkippedHits=1 and non-exhausted summary, got %+v", summary)
+	}
+}
+
+func TestQueryExpandsHostV1MultiServiceAndSkipsCertificateV1(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"result": {
+				"hits": [
+					{
+						"host_v1": {
+							"resource": {
+								"ip": "203.0.113.10",
+								"dns": {"names": ["edge.example.com"]},
+								"location": {"country": "United States", "province": "California", "city": "San Francisco"},
+								"autonomous_system": {"asn": 13335, "organization": "Cloudflare, Inc."},
+								"services": [
+									{
+										"port": 443,
+										"protocol": "HTTP",
+										"transport_protocol": "tcp",
+										"banner": "HTTP/1.1 200 OK",
+										"scan_time": "2026-01-15T12:30:45Z",
+										"software": [{"product": "nginx"}, {"product": "OpenSSL"}, {"product": "NGINX"}],
+										"cert": {
+											"parsed": {
+												"serial_number_hex": "0a1b2c",
+												"subject": {
+													"common_name": ["*.example.com"],
+													"organization": ["Example Corp"]
+												}
+											}
+										},
+										"endpoints": [
+											{
+												"http": {
+													"uri": "https://edge.example.com:443/",
+													"html_title": "Edge Portal",
+													"status_code": 200
+												}
+											}
+										]
+									},
+									{
+										"port": 22,
+										"protocol": "SSH",
+										"transport_protocol": "tcp",
+										"banner": "SSH-2.0-OpenSSH_9.6",
+										"scan_time": "2026-01-15T12:31:00Z",
+										"software": [{"product": "OpenSSH"}]
+									}
+								]
+							}
+						}
+					},
+					{
+						"certificate_v1": {
+							"resource": {"fingerprint_sha256": "deadbeef"}
+						}
+					},
+					{
+						"host_v1": {
+							"resource": {
+								"ip": "203.0.113.11",
+								"autonomous_system": {"asn": 64512, "name": "TESTNET"}
+							}
+						}
+					}
+				],
+				"next_page_token": "",
+				"total_hits": 3
+			}
+		}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{
+			CensysToken: "test-token",
+			CensysOrgId: "test-org",
+			BaseURLs:    map[string]string{"censys": server.URL},
+		},
+		0, 10, 0, []string{"censys"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: "host.services.port: 443", Limit: 10})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var items []sources.Result
+	var summary *sources.QuerySummary
+	for res := range ch {
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+		if res.Summary != nil {
+			summary = res.Summary
+			continue
+		}
+		items = append(items, res)
+	}
+	if len(items) != 3 {
+		t.Fatalf("len(items)=%d, want 3", len(items))
+	}
+
+	svc0 := items[0]
+	if svc0.IP != "203.0.113.10" || svc0.Host != "edge.example.com" || svc0.Port != 443 || svc0.Url != "https://edge.example.com:443/" {
+		t.Fatalf("unexpected svc0: %+v", svc0)
+	}
+	wantExtras := map[string]string{
+		"http.title":       "Edge Portal",
+		"http.status_code": "200",
+		"banner":           "HTTP/1.1 200 OK",
+		"protocol":         "HTTP",
+		"transport":        "tcp",
+		"component":        "nginx, OpenSSL",
+		"asn":              "AS13335",
+		"org":              "Cloudflare, Inc.",
+		"country":          "United States",
+		"province":         "California",
+		"city":             "San Francisco",
+		"cert.sn":          "0a1b2c",
+		"cert.subject.cn":  "*.example.com",
+		"cert.subject.o":   "Example Corp",
+		"timestamp":        "2026-01-15T12:30:45Z",
+	}
+	for k, want := range wantExtras {
+		if svc0.Extras[k] != want {
+			t.Fatalf("svc0.Extras[%q]=%q, want %q", k, svc0.Extras[k], want)
+		}
+	}
+
+	svc1 := items[1]
+	if svc1.IP != "203.0.113.10" || svc1.Port != 22 || svc1.Extras["protocol"] != "SSH" || svc1.Extras["component"] != "OpenSSH" {
+		t.Fatalf("unexpected svc1: %+v", svc1)
+	}
+	if _, hasTitle := svc1.Extras["http.title"]; hasTitle {
+		t.Fatalf("svc1 should not inherit svc0 http.title: %+v", svc1.Extras)
+	}
+
+	hostOnly := items[2]
+	if hostOnly.IP != "203.0.113.11" || hostOnly.Port != 0 || hostOnly.Extras["asn"] != "AS64512" || hostOnly.Extras["org"] != "TESTNET" {
+		t.Fatalf("unexpected hostOnly: %+v", hostOnly)
+	}
+
+	if summary == nil || summary.SkippedHits != 1 || summary.RawFetched != 3 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+}
+
+func TestQueryHostV1LimitTruncation(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"result": {
+				"hits": [
+					{"host_v1": {"resource": {"ip": "198.51.100.1", "services": [{"port": 80}, {"port": 443}, {"port": 8080}]}}},
+					{"host_v1": {"resource": {"ip": "198.51.100.2", "services": [{"port": 22}, {"port": 443}, {"port": 3306}]}}}
+				],
+				"next_page_token": "",
+				"total_hits": 2
+			}
+		}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{
+			CensysToken: "test-token",
+			CensysOrgId: "test-org",
+			BaseURLs:    map[string]string{"censys": server.URL},
+		},
+		0, 10, 0, []string{"censys"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: "host.services.port: 443", Limit: 4})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var items []sources.Result
+	var summary *sources.QuerySummary
+	for res := range ch {
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+		if res.Summary != nil {
+			summary = res.Summary
+			continue
+		}
+		items = append(items, res)
+	}
+	if len(items) != 4 {
+		t.Fatalf("len(items)=%d, want 4", len(items))
+	}
+	if items[3].IP != "198.51.100.2" || items[3].Port != 22 {
+		t.Fatalf("unexpected 4th item: %+v", items[3])
+	}
+	if summary == nil || summary.RawFetched != 4 || summary.StopReason != sources.StopReasonLimit {
+		t.Fatalf("unexpected summary: %+v", summary)
 	}
 }

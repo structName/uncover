@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -412,9 +414,168 @@ func TestNewSessionBindsHardenedHTTPClient2(t *testing.T) {
 	require.NotNil(t, session.Client.HTTPClient2)
 	require.Equal(t, 7*time.Second, session.Client.HTTPClient2.Timeout)
 	require.NotNil(t, session.Client.HTTPClient2.CheckRedirect)
+	tr, ok := session.Client.HTTPClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.GreaterOrEqual(t, tr.MaxIdleConnsPerHost, 32)
 	tr2, ok := session.Client.HTTPClient2.Transport.(*http.Transport)
 	require.True(t, ok)
+	require.GreaterOrEqual(t, tr2.MaxIdleConnsPerHost, 32)
 	require.NotNil(t, tr2.TLSClientConfig)
 	require.Equal(t, uint16(tls.VersionTLS12), tr2.TLSClientConfig.MinVersion)
 	require.False(t, tr2.TLSClientConfig.InsecureSkipVerify)
+}
+
+func TestSessionDoReusesKeepAliveConnection(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 2 {
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(strings.Repeat("x", 8192)))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	session, err := NewSession(&Keys{}, 0, 5, 100, []string{"fofa"}, time.Second, "")
+	require.NoError(t, err)
+	defer session.Close()
+
+	var mu sync.Mutex
+	var reused []bool
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			mu.Lock()
+			reused = append(reused, info.Reused)
+			mu.Unlock()
+		},
+	}
+	ctx := httptrace.WithClientTrace(context.Background(), trace)
+
+	req1, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/page1", nil)
+	require.NoError(t, err)
+	resp1, err := session.Do(req1, "fofa")
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, resp1.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp1.Body.Close())
+
+	req2, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/page2", nil)
+	require.NoError(t, err)
+	resp2, err := session.Do(req2, "fofa")
+	require.Error(t, err)
+	require.NotNil(t, resp2)
+	require.Equal(t, http.StatusTooManyRequests, resp2.StatusCode)
+
+	req3, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/page3", nil)
+	require.NoError(t, err)
+	resp3, err := session.Do(req3, "fofa")
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, resp3.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp3.Body.Close())
+
+	mu.Lock()
+	gotReused := append([]bool(nil), reused...)
+	mu.Unlock()
+	require.Len(t, gotReused, 3)
+	require.False(t, gotReused[0])
+	require.True(t, gotReused[1])
+	require.True(t, gotReused[2])
+}
+
+func TestSessionDoReturnsStructuredHTTPStatusError(t *testing.T) {
+	type httpStatusCarrier interface {
+		HTTPStatusCode() int
+		RetryAfterDuration() time.Duration
+		ErrorBodySnippet() string
+	}
+
+	t.Run("seconds retry-after, redacted url, and 4096B body snippet cap", func(t *testing.T) {
+		payload := strings.Repeat("a", 4096) + strings.Repeat("b", 2048)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "42")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer srv.Close()
+
+		session, err := NewSession(&Keys{}, 0, 5, 100, []string{"fofa"}, time.Second, "")
+		require.NoError(t, err)
+		defer session.Close()
+
+		req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/search?key=SECRET-TOKEN&q=ok", nil)
+		require.NoError(t, err)
+
+		resp, err := session.Do(req, "fofa")
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, http.NoBody, resp.Body)
+
+		var statusErr *HTTPStatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
+		require.Equal(t, 42*time.Second, statusErr.RetryAfter)
+		require.NotContains(t, statusErr.URL, "SECRET-TOKEN")
+		require.Contains(t, statusErr.URL, "key=xxxxx")
+		require.Contains(t, statusErr.Error(), "unexpected status code 429 received from ")
+		require.NotContains(t, statusErr.Error(), "SECRET-TOKEN")
+		require.Len(t, statusErr.BodySnippet, 4096)
+		require.Equal(t, strings.Repeat("a", 4096), statusErr.BodySnippet)
+
+		var carrier httpStatusCarrier
+		require.ErrorAs(t, err, &carrier)
+		require.Equal(t, http.StatusTooManyRequests, carrier.HTTPStatusCode())
+		require.Equal(t, 42*time.Second, carrier.RetryAfterDuration())
+		require.Equal(t, statusErr.BodySnippet, carrier.ErrorBodySnippet())
+	})
+
+	t.Run("http-date retry-after and 5m cap", func(t *testing.T) {
+		futureDate := time.Now().UTC().Add(30 * time.Second).Format(http.TimeFormat)
+		farFutureDate := time.Now().UTC().Add(20 * time.Minute).Format(http.TimeFormat)
+		pastDate := time.Now().UTC().Add(-2 * time.Minute).Format(http.TimeFormat)
+
+		cases := []struct {
+			name   string
+			header string
+			min    time.Duration
+			max    time.Duration
+		}{
+			{name: "seconds capped at 5m", header: "900", min: 5 * time.Minute, max: 5 * time.Minute},
+			{name: "huge int capped at 5m", header: "99999999999999999999", min: 5 * time.Minute, max: 5 * time.Minute},
+			{name: "negative seconds to zero", header: "-15", min: 0, max: 0},
+			{name: "http-date future", header: futureDate, min: 20 * time.Second, max: 35 * time.Second},
+			{name: "http-date capped at 5m", header: farFutureDate, min: 5 * time.Minute, max: 5 * time.Minute},
+			{name: "http-date past to zero", header: pastDate, min: 0, max: 0},
+			{name: "invalid header to zero", header: "not-a-date", min: 0, max: 0},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Retry-After", tc.header)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"busy"}`))
+				}))
+				defer srv.Close()
+
+				session, err := NewSession(&Keys{}, 0, 5, 100, []string{"shodan"}, time.Second, "")
+				require.NoError(t, err)
+				defer session.Close()
+
+				req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/test", nil)
+				require.NoError(t, err)
+				_, err = session.Do(req, "shodan")
+				var statusErr *HTTPStatusError
+				require.ErrorAs(t, err, &statusErr)
+				require.Equal(t, http.StatusServiceUnavailable, statusErr.StatusCode)
+				require.GreaterOrEqual(t, statusErr.RetryAfter, tc.min)
+				require.LessOrEqual(t, statusErr.RetryAfter, tc.max)
+				require.Equal(t, `{"error":"busy"}`, statusErr.BodySnippet)
+			})
+		}
+	})
 }

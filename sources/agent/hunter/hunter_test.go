@@ -152,3 +152,88 @@ func TestHunterQueryAPIError(t *testing.T) {
 		})
 	}
 }
+
+func TestHunterExtractsExtendedExtrasFields(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"code": 200,
+			"data": {
+				"total": 1,
+				"arr": [
+					{
+						"ip": "198.51.100.20",
+						"port": 443,
+						"domain": "app.hunter.test",
+						"url": "https://app.hunter.test",
+						"web_title": "Hunter App",
+						"banner": "HTTP/1.1 200 OK",
+						"country": "China",
+						"province": "Beijing",
+						"city": "Beijing",
+						"protocol": "https",
+						"status_code": 200,
+						"component": [{"name": "nginx", "version": "1.24"}, {"name": "OpenSSL", "version": "3.0"}],
+						"as_org": "Alibaba Cloud LLC",
+						"isp": "China Telecom",
+						"number": "京ICP备12345678号",
+						"os": "Linux",
+						"updated_at": "2026-01-15T12:30:45+08:00"
+					}
+				]
+			}
+		}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{HunterToken: "k", BaseURLs: map[string]string{"hunter": server.URL}},
+		0, 5, 0, []string{"hunter"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: `ip="198.51.100.20"`, Limit: 10})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var items []sources.Result
+	for r := range ch {
+		if r.Error != nil {
+			t.Fatalf("unexpected error: %v", r.Error)
+		}
+		if r.Summary != nil {
+			continue
+		}
+		items = append(items, r)
+	}
+	if len(items) != 1 {
+		t.Fatalf("len(items)=%d, want 1", len(items))
+	}
+	got := items[0]
+	wantExtras := map[string]string{
+		"web_title":   "Hunter App",
+		"banner":      "HTTP/1.1 200 OK",
+		"country":     "China",
+		"province":    "Beijing",
+		"city":        "Beijing",
+		"protocol":    "https",
+		"status_code": "200",
+		"component":   "nginx, OpenSSL",
+		"org":         "Alibaba Cloud LLC",
+		"isp":         "China Telecom",
+		"icp":         "京ICP备12345678号",
+		"os":          "Linux",
+		"timestamp":   "2026-01-15T12:30:45+08:00",
+	}
+	for k, want := range wantExtras {
+		if got.Extras[k] != want {
+			t.Fatalf("Extras[%q]=%q, want %q", k, got.Extras[k], want)
+		}
+	}
+}

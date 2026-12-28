@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,6 +37,87 @@ var DefaultRateLimits = map[string]*ratelimit.Options{
 	"onyphe":     {Key: "onyphe", MaxCount: 1, Duration: time.Second},
 	"driftnet":   {Key: "driftnet", MaxCount: 5, Duration: time.Second},
 	"greynoise":  {Key: "greynoise", MaxCount: 1, Duration: time.Second},
+}
+
+const (
+	maxRetryAfter        = 5 * time.Minute
+	maxErrorBodySnippet  = 4096
+	maxErrorBodyDrain    = 64 << 10
+	MaxResponseBodyBytes = 16 << 20
+	maxBodyCloseDrain    = 4096
+)
+
+type HTTPStatusError struct {
+	StatusCode  int
+	RetryAfter  time.Duration
+	URL         string
+	BodySnippet string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("unexpected status code %d received from %s", e.StatusCode, e.URL)
+}
+
+func (e *HTTPStatusError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
+}
+
+func (e *HTTPStatusError) RetryAfterDuration() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.RetryAfter
+}
+
+func (e *HTTPStatusError) ErrorBodySnippet() string {
+	if e == nil {
+		return ""
+	}
+	return e.BodySnippet
+}
+
+func DrainAndClose(body io.ReadCloser) error {
+	if body == nil {
+		return nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxBodyCloseDrain))
+	return body.Close()
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		maxSecs := int64(maxRetryAfter / time.Second)
+		if secs >= maxSecs {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		return maxRetryAfter
+	}
+	if parsed, err := http.ParseTime(raw); err == nil {
+		d := parsed.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	return 0
 }
 
 // Session handles session agent sessions
@@ -215,23 +297,27 @@ func (s *Session) Do(request *retryablehttp.Request, source string) (*http.Respo
 	if s.ctx != nil && request != nil && request.Context() == context.Background() {
 		request = request.WithContext(s.ctx)
 	}
-	// close request connection (does not reuse connections)
-	request.Close = true
 	resp, err := s.Client.Do(request)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+			_ = DrainAndClose(resp.Body)
 		}
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		var snippet []byte
 		if resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			snippet, _ = io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySnippet))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyDrain))
 			_ = resp.Body.Close()
 			resp.Body = http.NoBody
 		}
-		return resp, fmt.Errorf("unexpected status code %d received from %s", resp.StatusCode, redactedRequestURL(request))
+		return resp, &HTTPStatusError{
+			StatusCode:  resp.StatusCode,
+			RetryAfter:  parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			URL:         redactedRequestURL(request),
+			BodySnippet: string(snippet),
+		}
 	}
 	return resp, nil
 }

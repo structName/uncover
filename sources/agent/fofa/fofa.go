@@ -188,20 +188,22 @@ func (agent *Agent) query(URL string, session *sources.Session, fofaRequest *Fof
 
 func (agent *Agent) queryPage(URL string, session *sources.Session, fofaRequest *FofaRequest, results chan sources.Result, remaining int) (int, *FofaResponse, bool) {
 	resp, err := agent.queryURL(session, URL, fofaRequest)
+	if resp != nil && resp.Body != nil {
+		defer func(body io.ReadCloser) {
+			if bodyCloseErr := sources.DrainAndClose(body); bodyCloseErr != nil {
+				gologger.Info().Msgf("response body close error : %v", bodyCloseErr)
+			}
+		}(resp.Body)
+	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
 			return 0, nil, false
 		}
 		return 0, nil, false
 	}
-	defer func(Body io.ReadCloser) {
-		if bodyCloseErr := Body.Close(); bodyCloseErr != nil {
-			gologger.Info().Msgf("response body close error : %v", bodyCloseErr)
-		}
-	}(resp.Body)
 
 	fofaResponse := &FofaResponse{}
-	respBodyBytes, readErr := io.ReadAll(resp.Body)
+	respBodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, sources.MaxResponseBodyBytes))
 	if readErr != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
 			return 0, nil, false

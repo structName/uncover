@@ -141,6 +141,13 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 
 func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *Request, results chan sources.Result, remaining int) (int, *Response, bool) {
 	resp, err := agent.queryURL(session, URL, hunterRequest)
+	if resp != nil && resp.Body != nil {
+		defer func(body io.ReadCloser) {
+			if bodyCloseErr := sources.DrainAndClose(body); bodyCloseErr != nil {
+				gologger.Info().Msgf("response body close error : %v", bodyCloseErr)
+			}
+		}(resp.Body)
+	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
 			return 0, nil, false
@@ -148,12 +155,7 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 		return 0, nil, false
 	}
 
-	respBodyBytes, readErr := io.ReadAll(resp.Body)
-	defer func() {
-		if bodyCloseErr := resp.Body.Close(); bodyCloseErr != nil {
-			gologger.Info().Msgf("response body close error : %v", bodyCloseErr)
-		}
-	}()
+	respBodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, sources.MaxResponseBodyBytes))
 	if readErr != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
 			return 0, nil, false
@@ -243,6 +245,21 @@ func (agent *Agent) query(URL string, session *sources.Session, hunterRequest *R
 			}
 			if name := joinHunterComponentNames(hunterResult.Component); name != "" {
 				extras["component"] = name
+			}
+			if v := strings.TrimSpace(hunterResult.AsOrg); v != "" {
+				extras["org"] = v
+			}
+			if v := strings.TrimSpace(hunterResult.ISP); v != "" {
+				extras["isp"] = v
+			}
+			if v := strings.TrimSpace(hunterResult.Number); v != "" {
+				extras["icp"] = v
+			}
+			if v := strings.TrimSpace(hunterResult.OS); v != "" {
+				extras["os"] = v
+			}
+			if v := strings.TrimSpace(hunterResult.UpdatedAt); v != "" {
+				extras["timestamp"] = v
 			}
 			if len(extras) > 0 {
 				result.Extras = extras

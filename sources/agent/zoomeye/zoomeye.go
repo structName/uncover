@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/projectdiscovery/uncover/sources"
 )
+
+const DefaultFields = "ip,port,domain,hostname,url,os,title,app,service,banner,country,province,city,subdivisions,asn,isp,http.status_code,http.header.server,ssl.cert.serial,ssl.cert.subject.cn,update_time"
 
 var (
 	URL = "https://api.zoomeye.ai/v2/search"
@@ -27,6 +30,7 @@ type ZoomEyeRequest struct {
 	Query    string
 	Page     int
 	PageSize int
+	Fields   string
 }
 
 func (agent *Agent) Name() string {
@@ -64,6 +68,7 @@ func (agent *Agent) Query(session *sources.Session, query *sources.Query) (chan 
 				Query:    query.Query,
 				Page:     currentPage,
 				PageSize: pageSize,
+				Fields:   query.Fields,
 			}
 
 			emitted, zoomeyeResponse, hasTotal := agent.query(session.ResolveURL(agent.Name(), URL), session, zoomeyeRequest, results, remaining)
@@ -111,10 +116,15 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, zoomeyeReques
 	// Encode query to base64
 	queryBase64 := base64.StdEncoding.EncodeToString([]byte(zoomeyeRequest.Query))
 
+	fields := strings.TrimSpace(zoomeyeRequest.Fields)
+	if fields == "" {
+		fields = DefaultFields
+	}
 	requestBody := map[string]interface{}{
 		"qbase64":  queryBase64,
 		"page":     zoomeyeRequest.Page,
 		"pagesize": zoomeyeRequest.PageSize,
+		"fields":   fields,
 	}
 
 	jsonBody, err := json.Marshal(requestBody)
@@ -134,7 +144,7 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, zoomeyeReques
 func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *ZoomEyeRequest, results chan sources.Result, remaining int) (int, *ZoomEyeResponse, bool) {
 	resp, err := agent.queryURL(session, URL, zoomeyeRequest)
 	if resp != nil && resp.Body != nil {
-		defer func() { _ = resp.Body.Close() }()
+		defer func() { _ = sources.DrainAndClose(resp.Body) }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
@@ -143,7 +153,7 @@ func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *
 		return 0, nil, false
 	}
 
-	bodyBytes, readErr := io.ReadAll(resp.Body)
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, sources.MaxResponseBodyBytes))
 	if readErr != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
 			return 0, nil, false
@@ -216,14 +226,49 @@ func (agent *Agent) query(URL string, session *sources.Session, zoomeyeRequest *
 		if zr.Banner != "" {
 			extras["banner"] = zr.Banner
 		}
+		if zr.OS != "" {
+			extras["os"] = zr.OS
+		}
+		if zr.HTTPServer != "" {
+			extras["http.header.server"] = zr.HTTPServer
+		}
 		if zr.Country != "" {
 			extras["country"] = zr.Country
 		}
-		if zr.Province != "" {
-			extras["province"] = zr.Province
+		province := zr.Province
+		if province == "" {
+			province = zr.Subdivisions
+		}
+		if province != "" {
+			extras["province"] = province
 		}
 		if zr.City != "" {
 			extras["city"] = zr.City
+		}
+		if zr.ASN != "" {
+			extras["asn"] = zr.ASN
+		}
+		if zr.ISP != "" {
+			extras["isp"] = zr.ISP
+		}
+		org := zr.Org
+		if org == "" {
+			org = zr.ISP
+		}
+		if org != "" {
+			extras["org"] = org
+		}
+		if zr.StatusCode > 0 {
+			extras["status_code"] = strconv.Itoa(zr.StatusCode)
+		}
+		if zr.CertSerial != "" {
+			extras["cert.sn"] = zr.CertSerial
+		}
+		if zr.CertSubjectCN != "" {
+			extras["cert.subject.cn"] = zr.CertSubjectCN
+		}
+		if zr.UpdateTime != "" {
+			extras["timestamp"] = zr.UpdateTime
 		}
 		if len(extras) > 0 {
 			sourceResult.Extras = extras

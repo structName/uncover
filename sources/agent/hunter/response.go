@@ -14,6 +14,10 @@ type ResponseDataArr struct {
 	OS         string            `json:"os"`
 	StatusCode int               `json:"status_code"`
 	URL        string            `json:"url"`
+	AsOrg      string            `json:"as_org"`
+	ISP        string            `json:"isp"`
+	Number     string            `json:"number"`
+	UpdatedAt  string            `json:"updated_at"`
 }
 
 type HunterComponent struct {

@@ -112,7 +112,7 @@ func (agent *Agent) queryURL(session *sources.Session, URL string, shodanRequest
 func (agent *Agent) query(URL string, session *sources.Session, shodanRequest *ShodanRequest, results chan sources.Result, remaining int) (int, *ShodanResponse, bool) {
 	resp, err := agent.queryURL(session, URL, shodanRequest)
 	if resp != nil && resp.Body != nil {
-		defer func() { _ = resp.Body.Close() }()
+		defer func() { _ = sources.DrainAndClose(resp.Body) }()
 	}
 	if err != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: err}) {
@@ -121,7 +121,7 @@ func (agent *Agent) query(URL string, session *sources.Session, shodanRequest *S
 		return 0, nil, false
 	}
 
-	bodyBytes, readErr := io.ReadAll(resp.Body)
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, sources.MaxResponseBodyBytes))
 	if readErr != nil {
 		if !session.SendResult(results, sources.Result{Source: agent.Name(), Error: readErr}) {
 			return 0, nil, false

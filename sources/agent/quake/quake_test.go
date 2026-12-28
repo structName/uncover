@@ -190,3 +190,125 @@ func TestQuakeQueryAPIErrorCodesAndSummary(t *testing.T) {
 		}
 	})
 }
+
+func TestQuakeDefaultIncludeAndExtendedFields(t *testing.T) {
+	t.Parallel()
+
+	var capturedInclude []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req Request
+		_ = json.Unmarshal(body, &req)
+		capturedInclude = append([]string(nil), req.Include...)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"code": 0,
+			"message": "Successful.",
+			"data": [
+				{
+					"ip": "198.51.100.30",
+					"port": 443,
+					"hostname": "edge.quake.test",
+					"asn": 13335,
+					"org": "Cloudflare, Inc.",
+					"transport": "tcp",
+					"service": {
+						"name": "http/ssl",
+						"banner": "HTTP/1.1 200 OK",
+						"http": {"title": "Quake Edge", "status_code": 200},
+						"tls": {
+							"handshake_log": {
+								"server_certificates": {
+									"certificate": {
+										"parsed": {
+											"serial_number": "0a1b2c",
+											"subject": {
+												"common_name": ["*.quake.test"],
+												"organization": ["Quake Corp"]
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					"location": {
+						"country_cn": "中国",
+						"province_cn": "浙江",
+						"city_cn": "杭州"
+					},
+					"components": [
+						{"product_name": "Nginx"},
+						{"product_name": "OpenSSL"},
+						{"product_name": "nginx"},
+						{"product_name": " "}
+					]
+				}
+			],
+			"meta": {"pagination": {"count": 1, "total": 1}}
+		}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{QuakeToken: "k", BaseURLs: map[string]string{"quake": server.URL}},
+		0, 5, 0, []string{"quake"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: "port:443", Limit: 10})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var items []sources.Result
+	for r := range ch {
+		if r.Error != nil {
+			t.Fatalf("unexpected error: %v", r.Error)
+		}
+		if r.Summary != nil {
+			continue
+		}
+		items = append(items, r)
+	}
+
+	includeSet := map[string]bool{}
+	for _, f := range capturedInclude {
+		includeSet[f] = true
+	}
+	for _, reqField := range []string{"asn", "org", "transport"} {
+		if !includeSet[reqField] {
+			t.Fatalf("default Include missing %q: %v", reqField, capturedInclude)
+		}
+	}
+
+	if len(items) != 1 {
+		t.Fatalf("len(items)=%d, want 1", len(items))
+	}
+	got := items[0]
+	wantExtras := map[string]string{
+		"asn":                      "AS13335",
+		"org":                      "Cloudflare, Inc.",
+		"transport":                "tcp",
+		"service.name":             "http/ssl",
+		"service.banner":           "HTTP/1.1 200 OK",
+		"service.http.title":       "Quake Edge",
+		"service.http.status_code": "200",
+		"location.country_cn":      "中国",
+		"location.province_cn":     "浙江",
+		"location.city_cn":         "杭州",
+		"components.product_name":  "Nginx, OpenSSL",
+		"cert.sn":                  "0a1b2c",
+		"cert.subject.cn":          "*.quake.test",
+		"cert.subject.o":           "Quake Corp",
+	}
+	for k, want := range wantExtras {
+		if got.Extras[k] != want {
+			t.Fatalf("Extras[%q]=%q, want %q", k, got.Extras[k], want)
+		}
+	}
+}

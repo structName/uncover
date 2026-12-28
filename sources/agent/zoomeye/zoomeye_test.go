@@ -152,3 +152,151 @@ func TestZoomEyeQueryAPIErrorAndLimitTrim(t *testing.T) {
 		}
 	})
 }
+
+func TestZoomEyeSendsExplicitFieldsAndParsesExtendedFields(t *testing.T) {
+	t.Parallel()
+
+	var capturedFields string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if f, ok := req["fields"].(string); ok {
+			capturedFields = f
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"code": 60000,
+			"message": "success",
+			"total": 2,
+			"data": [
+				{
+					"ip": "203.0.113.5",
+					"port": 443,
+					"domain": "example.com",
+					"hostname": "portal.example.com",
+					"url": "https://portal.example.com",
+					"os": "Linux",
+					"title": ["Portal Home"],
+					"app": "nginx",
+					"service": "http",
+					"banner": "HTTP/1.1 200 OK",
+					"country": "United States",
+					"subdivisions": "California",
+					"city": "San Francisco",
+					"asn": 13335,
+					"isp": "Cloudflare, Inc.",
+					"http.status_code": 200,
+					"http.header.server": "nginx/1.24",
+					"ssl.cert.serial": "0a1b2c3d",
+					"ssl.cert.subject.cn": "*.example.com",
+					"update_time": "2026-01-15T12:30:45Z"
+				},
+				{
+					"ip": "203.0.113.6",
+					"port": 8443,
+					"domain": "legacy.example.com",
+					"title": "Legacy Console",
+					"app": "Tomcat",
+					"service": "https",
+					"province": "Beijing",
+					"asn": "AS4134",
+					"org": "ChinaNet",
+					"status_code": 302,
+					"ssl": {
+						"cert": {
+							"serial": "ff00ee",
+							"subject": {"cn": "legacy.example.com"}
+						}
+					},
+					"timestamp": "2026-01-16T08:00:00Z"
+				}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	session, err := sources.NewSession(
+		&sources.Keys{ZoomEyeToken: "k", BaseURLs: map[string]string{"zoomeye": server.URL}},
+		0, 5, 0, []string{"zoomeye"}, time.Second, "",
+	)
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer session.Close()
+
+	ch, err := (&Agent{}).Query(session, &sources.Query{Query: `port="443"`, Limit: 10})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	var items []sources.Result
+	for r := range ch {
+		if r.Error != nil {
+			t.Fatalf("unexpected error: %v", r.Error)
+		}
+		if r.Summary != nil {
+			continue
+		}
+		items = append(items, r)
+	}
+	if capturedFields != DefaultFields {
+		t.Fatalf("captured fields=%q, want %q", capturedFields, DefaultFields)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items)=%d, want 2", len(items))
+	}
+
+	first := items[0]
+	if first.IP != "203.0.113.5" || first.Port != 443 || first.Host != "portal.example.com" || first.Url != "https://portal.example.com" {
+		t.Fatalf("unexpected first item: %+v", first)
+	}
+	if _, hasProto := first.Extras["protocol"]; hasProto {
+		t.Fatalf("zoomeye must never map service into protocol extra: %+v", first.Extras)
+	}
+	wantFirst := map[string]string{
+		"title":              "Portal Home",
+		"app":                "nginx",
+		"service":            "http",
+		"banner":             "HTTP/1.1 200 OK",
+		"os":                 "Linux",
+		"http.header.server": "nginx/1.24",
+		"country":            "United States",
+		"province":           "California",
+		"city":               "San Francisco",
+		"asn":                "AS13335",
+		"isp":                "Cloudflare, Inc.",
+		"org":                "Cloudflare, Inc.",
+		"status_code":        "200",
+		"cert.sn":            "0a1b2c3d",
+		"cert.subject.cn":    "*.example.com",
+		"timestamp":          "2026-01-15T12:30:45Z",
+	}
+	for k, want := range wantFirst {
+		if first.Extras[k] != want {
+			t.Fatalf("first.Extras[%q]=%q, want %q", k, first.Extras[k], want)
+		}
+	}
+
+	second := items[1]
+	if _, hasProto := second.Extras["protocol"]; hasProto {
+		t.Fatalf("zoomeye must never emit protocol extra: %+v", second.Extras)
+	}
+	wantSecond := map[string]string{
+		"title":           "Legacy Console",
+		"app":             "Tomcat",
+		"service":         "https",
+		"province":        "Beijing",
+		"asn":             "AS4134",
+		"org":             "ChinaNet",
+		"status_code":     "302",
+		"cert.sn":         "ff00ee",
+		"cert.subject.cn": "legacy.example.com",
+		"timestamp":       "2026-01-16T08:00:00Z",
+	}
+	for k, want := range wantSecond {
+		if second.Extras[k] != want {
+			t.Fatalf("second.Extras[%q]=%q, want %q", k, second.Extras[k], want)
+		}
+	}
+}
